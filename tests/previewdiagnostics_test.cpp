@@ -7,6 +7,8 @@
 #include "avclearning.h"
 #include "macroblockview.h"
 #include "avcmotionprovider.h"
+#include "psnrpanel.h"
+#include "piqepanel.h"
 
 #include <QApplication>
 #include <QClipboard>
@@ -23,6 +25,15 @@
 #include <QThread>
 #include <QMouseEvent>
 #include <QScreen>
+#include <QComboBox>
+#include <QSpinBox>
+#include <QTableView>
+#include <QTemporaryDir>
+#include <QtConcurrent>
+
+void testRawVideo();
+void testFramePsnr();
+void testPiqe();
 
 static void require(bool condition, const char *message)
 {
@@ -153,6 +164,61 @@ struct PreviewProviderDiagnosticsTest {
 };
 
 struct MainWindowStatusTest {
+    static void qualityUi(){
+        QTemporaryDir dir;QFile file(dir.filePath("quality.i420"));QByteArray bytes;
+        for(int y=0;y<32;++y)for(int x=0;x<32;++x)bytes.append(char((x*37+y*71+x*y*13)%256));
+        bytes+=QByteArray(512,char(128));require(file.open(QIODevice::WriteOnly),"quality fixture");file.write(bytes);file.close();
+        RawVideoFormat format;format.width=format.height=32;const auto stream=openRawVideo(file.fileName(),format);
+        MainWindow window;window.resize(1280,850);window.show();window.m_watcher.setFuture(QtConcurrent::run([stream]{return stream;}));
+        QElapsedTimer timer;timer.start();while((window.m_stream!=stream||!window.m_previews->isIdle())&&timer.elapsed()<5000){QApplication::processEvents();QThread::msleep(1);}
+        require(window.m_stream==stream,"quality file loaded");
+        auto *tabs=window.findChild<QTabWidget *>("qualityAssessmentTabs");window.m_tabs->setCurrentWidget(tabs);tabs->setCurrentIndex(1);QApplication::processEvents();
+        auto *result=window.m_piqe->findChild<QLabel *>("piqeResult");
+        require(result->text().contains(QStringLiteral("尚未评估")),"quality tab activation does not decode");
+        window.m_piqe->findChild<QPushButton *>("piqeCompute")->click();timer.restart();
+        while(!result->text().contains("96.81")&&timer.elapsed()<5000){QApplication::processEvents();QThread::msleep(1);}
+        require(result->text().contains("96.81")&&result->text().contains(QStringLiteral("活动块 4 / 4")),"quality page end-to-end result");
+        QApplication::processEvents();
+        if(!qEnvironmentVariableIsEmpty("BITSCOPE_QUALITY_SCREENSHOT"))window.grab().save(qEnvironmentVariable("BITSCOPE_QUALITY_SCREENSHOT"));
+        tabs->setCurrentIndex(0);tabs->setCurrentIndex(1);require(result->text().contains("96.81"),"return to quality tab retains cached result");
+        window.close();
+    }
+    static void rawImport() {
+        QTemporaryDir dir;QFile file(dir.filePath("test.i420"));
+        require(file.open(QIODevice::WriteOnly),"raw UI fixture");file.write(QByteArray::fromHex("10eb51818080").repeated(4));file.close();
+        MainWindow window;window.resize(1280,850);window.show();
+        const auto previous=window.m_stream;
+        QTimer::singleShot(0,[&]{auto *d=qobject_cast<QDialog *>(QApplication::activeModalWidget());require(d&&d->objectName()=="rawImportDialog","raw settings before import");d->reject();});
+        window.openFile(file.fileName());require(window.m_stream==previous&&window.m_lastPath.isEmpty(),"cancel preserves document");
+        QTimer::singleShot(0,[&]{auto *d=qobject_cast<QDialog *>(QApplication::activeModalWidget());require(d!=nullptr,"raw dialog");d->findChild<QSpinBox *>("rawWidth")->setValue(2);d->findChild<QSpinBox *>("rawHeight")->setValue(2);if(!qEnvironmentVariableIsEmpty("BITSCOPE_RAW_SCREENSHOT"))d->grab().save(qEnvironmentVariable("BITSCOPE_RAW_SCREENSHOT")+"-dialog.png");d->accept();});
+        window.openFile(file.fileName());
+        QElapsedTimer timer;timer.start();
+        while((!window.m_stream||window.m_macroView->m_rawBytes.isEmpty())&&timer.elapsed()<5000){QApplication::processEvents();QThread::msleep(1);}
+        require(window.m_stream&&window.m_stream->codec==Codec::Raw&&window.m_stream->frames.size()==4,"raw accepted import");
+        auto *quality=window.findChild<QTabWidget *>("qualityAssessmentTabs");
+        require(quality&&quality->count()==2&&quality->widget(0)->isAncestorOf(window.m_psnr)&&quality->widget(1)->isAncestorOf(window.m_piqe),"quality tab contains both assessment modes");
+        require(window.m_tabs->tabText(window.m_tabs->indexOf(quality))==QStringLiteral("画质评估")&&!window.m_summary->isAncestorOf(window.m_psnr),"PSNR moved out of summary");
+        require(window.m_macroView->m_rawBytes.size()==6&&!window.m_macroView->m_image.isNull(),"raw selected full image");
+        require(!window.m_tabs->isTabVisible(window.m_tabs->indexOf(window.m_slices))&&!window.m_tabs->isTabVisible(window.m_tabs->indexOf(window.m_cuTree)),"raw hides encoded-only panels");
+        require(window.m_table->isColumnHidden(4)&&window.m_rawPlane->count()==4,"raw hides POC and exposes planes");
+        require(window.m_macroView->blockDetails(0).contains("Y 16"),"pixel tooltip uses original sample");
+        const auto original=window.m_stream;
+        QTimer::singleShot(0,[&]{qobject_cast<QDialog *>(QApplication::activeModalWidget())->reject();});window.openFile(file.fileName());require(window.m_stream==original,"reconfigure cancel retains raw image");
+        if(!qEnvironmentVariableIsEmpty("BITSCOPE_RAW_SCREENSHOT"))window.grab().save(qEnvironmentVariable("BITSCOPE_RAW_SCREENSHOT"));
+        if(!qEnvironmentVariableIsEmpty("BITSCOPE_PSNR_SCREENSHOT")){
+            window.m_tabs->setCurrentIndex(window.m_tabs->count()-1);
+            QApplication::processEvents();window.grab().save(qEnvironmentVariable("BITSCOPE_PSNR_SCREENSHOT"));
+        }
+        window.m_mode->setCurrentIndex(1);require(window.m_mode->currentIndex()==0&&window.m_model->mode()==FrameTableModel::Mode::Frames,"raw cannot enter NAL view via shortcut");
+        // Exercise the normal completion path when returning to an encoded file.
+        auto encoded=std::make_shared<StreamInfo>();encoded->codec=Codec::Hevc;
+        window.m_currentFrame=-1;
+        window.m_watcher.setFuture(QtConcurrent::run([encoded]{return encoded;}));
+        timer.restart();while(window.m_stream!=encoded&&timer.elapsed()<5000){QApplication::processEvents();QThread::msleep(1);}
+        require(window.m_stream==encoded&&window.m_mode->isEnabled()&&window.m_rawPlane->isHidden(),"encoded controls restored after raw import");
+        require(!window.m_table->isColumnHidden(4)&&window.m_tabs->isTabVisible(window.m_tabs->indexOf(window.m_cuTree))&&window.m_tabs->isTabVisible(window.m_tabs->indexOf(window.m_slices)),"encoded columns and tabs restored");
+        window.close();
+    }
     static void hoverDetails()
     {
         QString motionError;
@@ -442,6 +508,11 @@ struct MainWindowStatusTest {
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
+    testRawVideo();
+    testFramePsnr();
+    testPiqe();
+    bitscope::MainWindowStatusTest::rawImport();
+    bitscope::MainWindowStatusTest::qualityUi();
     bitscope::PreviewProviderDiagnosticsTest::run();
     bitscope::MainWindowStatusTest::run();
     bitscope::MainWindowStatusTest::hoverDetails();

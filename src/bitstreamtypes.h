@@ -1,4 +1,5 @@
 #pragma once
+#include "rawformat.h"
 
 #include <QByteArray>
 #include <QImage>
@@ -11,7 +12,7 @@
 
 namespace bitscope {
 
-enum class Codec { Avc, Hevc, Mpeg4Visual, Av1 };
+enum class Codec { Avc, Hevc, Mpeg4Visual, Av1, Raw };
 
 struct SyntaxField {
     QString name;
@@ -251,6 +252,9 @@ struct ParameterSetInfo {
 };
 
 struct StreamInfo {
+    RawVideoFormat rawFormat;
+    qint64 rawFrameBytes = 0;
+    qint64 rawTrailingBytes = 0;
     QString filePath;
     QString fileName;
     QString format;
@@ -277,6 +281,7 @@ struct StreamInfo {
     QString error;
 
     QString codecName() const {
+        if (codec == Codec::Raw) return QStringLiteral("原始图像 · %1").arg(rawFormat.pixelFormat);
         if (codec == Codec::Avc) return QStringLiteral("H.264 / AVC");
         if (codec == Codec::Hevc) return QStringLiteral("H.265 / HEVC");
         if (codec == Codec::Mpeg4Visual) return QStringLiteral("MPEG-4 Part 2 Visual");
@@ -284,6 +289,7 @@ struct StreamInfo {
     }
 
     QString entropyCodingName() const {
+        if (codec == Codec::Raw) return QStringLiteral("不适用");
         if (codec == Codec::Hevc) return QStringLiteral("CABAC");
         if (codec == Codec::Av1) return QStringLiteral("多符号算术编码");
         if (codec == Codec::Mpeg4Visual) return QStringLiteral("VLC");

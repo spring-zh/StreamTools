@@ -1,4 +1,5 @@
 #include "macroblockview.h"
+#include "rawvideo.h"
 #include "avclearning.h"
 
 #include <QApplication>
@@ -83,6 +84,7 @@ void MacroblockView::setStream(StreamPtr stream)
 {
     hideBubble();
     m_stream = std::move(stream);
+    m_rawBytes.clear();
     m_frameIndex = -1;
     m_image = {};
     m_error.clear();
@@ -95,12 +97,19 @@ void MacroblockView::setFrame(int frameIndex)
     if (m_frameIndex == frameIndex)
         return;
     m_frameIndex = frameIndex;
+    m_rawBytes.clear();
     hideBubble();
     m_image = {};
     m_error.clear();
     m_hover = {-1, -1};
     m_hoverCu = -1;
     update();
+}
+
+void MacroblockView::setRawFrameData(int frameIndex, const QByteArray &bytes)
+{
+    if(frameIndex!=m_frameIndex)return;
+    m_rawBytes=bytes;showBubble();
 }
 
 void MacroblockView::setFrameImage(int frameIndex, const QImage &image)
@@ -308,6 +317,7 @@ void MacroblockView::paintEvent(QPaintEvent *)
                          QStringLiteral("正在按需生成 Frame %1 预览…").arg(frame.index));
     }
 
+    if(m_stream->codec==Codec::Raw){painter.restore();return;}
     if (frame.unitColumns <= 0 || frame.unitRows <= 0) {
         painter.restore();
         return;
@@ -474,6 +484,7 @@ void MacroblockView::mouseMoveEvent(QMouseEvent *event)
     const int pixelY = std::clamp(
         int((event->position().y() - picture.top()) / picture.height() * m_stream->height),
         0, m_stream->height - 1);
+    if(m_stream->codec==Codec::Raw){m_hover={pixelX,pixelY};showBubble();return;}
     const int column = std::clamp(pixelX / frame.unitSize, 0, frame.unitColumns - 1);
     const int row = std::clamp(pixelY / frame.unitSize, 0, frame.unitRows - 1);
     int address = row * frame.unitColumns + column;
@@ -676,6 +687,7 @@ void MacroblockView::hideBubble()
 
 QString MacroblockView::blockDetails(int address)
 {
+    if(m_stream->codec==Codec::Raw)return rawPixelDescription(m_stream->rawFormat,m_rawBytes,address%m_stream->width,address/m_stream->width);
     const auto &frame = m_stream->frames.at(m_frameIndex);
     const auto value = [](int n) { return n < 0 ? QStringLiteral("未获取") : QString::number(n); };
     const auto safe = [](const QString &s) { return s.isEmpty() ? QStringLiteral("未获取") : s.toHtmlEscaped(); };

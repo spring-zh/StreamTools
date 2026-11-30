@@ -19,6 +19,7 @@ public:
     void setStream(StreamPtr stream);
     void setFrame(int frameIndex);
     void setFrameImage(int frameIndex, const QImage &image);
+    void setRawFrameData(int frameIndex, const QByteArray &bytes);
     void setFrameError(int frameIndex, const QString &error);
     void setGridVisible(bool visible);
     void setSliceOverlayVisible(bool visible);
@@ -63,6 +64,7 @@ private:
     StreamPtr m_stream;
     int m_frameIndex = -1;
     QImage m_image;
+    QByteArray m_rawBytes;
     QString m_error;
     bool m_showGrid = true;
     bool m_showSlices = true;

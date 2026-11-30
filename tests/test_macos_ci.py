@@ -24,6 +24,12 @@ with patch.dict(sys.modules, {"package_macos": load("package_macos")}):
 
 
 class MacCiTests(unittest.TestCase):
+    def test_minimal_ffmpeg_has_native_psnr_pixel_output(self):
+        source = (SCRIPTS / "build_macos_deps.py").read_text(encoding="utf-8")
+        self.assertIn("--enable-muxer=image2,rawvideo", source)
+        self.assertIn("--enable-encoder=mjpeg,rawvideo", source)
+        self.assertIn("select,showinfo", source)
+
     def test_workflow_builds_every_registered_ctest_driver(self):
         cmake = (SCRIPTS.parent / "CMakeLists.txt").read_text(encoding="utf-8")
         workflow = (SCRIPTS.parent / ".github/workflows/macos-build.yml").read_text(encoding="utf-8")

@@ -1,4 +1,8 @@
 #include "mainwindow.h"
+#include "rawimportdialog.h"
+#include "rawvideo.h"
+#include "psnrpanel.h"
+#include "piqepanel.h"
 
 #include "av1blockprovider.h"
 #include "avcmotionprovider.h"
@@ -42,6 +46,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollBar>
+#include <QScrollArea>
 #include <QSet>
 #include <QSettings>
 #include <QShortcut>
@@ -162,6 +167,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     applyTheme();
     configurePlatformWindow(this);
     m_previews = new PreviewProvider(this);
+    m_psnr->setPreviewIdleCheck([this]{return m_previews->isIdle()&&!m_piqe->isBusy();});
+    m_piqe->setPreviewIdleCheck([this]{return m_previews->isIdle()&&!m_psnr->isBusy();});
     m_hevcCuProvider = new HevcCuProvider(this);
     m_av1BlockProvider = new Av1BlockProvider(this);
     m_motionProvider = new AvcMotionProvider(this);
@@ -196,6 +203,10 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     });
 
     connect(&m_watcher, &QFutureWatcher<StreamPtr>::finished, this, &MainWindow::parseFinished);
+    connect(m_previews, &PreviewProvider::rawFrameReady, this, [this](int frame,const QImage &image,const QByteArray &bytes){
+        m_macroView->setFrameImage(frame,image);
+        m_macroView->setRawFrameData(frame,bytes);
+    });
     connect(m_previews, &PreviewProvider::thumbnailReady, this, [this](int frame, const QImage &image) {
         m_model->setThumbnail(frame, image);
         m_macroView->setFrameImage(frame, image);
@@ -306,6 +317,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 }
 
 MainWindow::~MainWindow() {
+    m_piqe->setStream({});
+    m_psnr->setStream({});
     disconnect(m_motionProvider, nullptr, this, nullptr);
     m_motionProvider->setStream({});
     // Stop workers before Qt destroys the preview widgets. Waiting for a
@@ -426,7 +439,7 @@ void MainWindow::buildUi() {
     titleSpacing->setFixedWidth(12);
     titleSpacing->setAttribute(Qt::WA_TransparentForMouseEvents);
     topBar->addWidget(titleSpacing);
-    m_fileLabel = new QLabel(QStringLiteral("尚未打开码流"), topBar);
+    m_fileLabel = new QLabel(QStringLiteral("尚未打开文件"), topBar);
     m_fileLabel->setObjectName(QStringLiteral("fileLabel"));
     m_fileLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
     m_fileLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
@@ -435,7 +448,7 @@ void MainWindow::buildUi() {
     m_fileLabel->setMinimumWidth(1);
 #endif
     topBar->addWidget(m_fileLabel);
-    auto *open = new QPushButton(QStringLiteral("打开码流…"), topBar);
+    auto *open = new QPushButton(QStringLiteral("打开文件…"), topBar);
     open->setObjectName(QStringLiteral("primaryButton"));
     connect(open, &QPushButton::clicked, this, &MainWindow::chooseFile);
     topBar->addWidget(open);
@@ -529,6 +542,7 @@ void MainWindow::buildUi() {
     auto *overlayTools = new QHBoxLayout;
     auto *grid = new QCheckBox(QStringLiteral("宏块 / CTU·CU / Superblock 网格"), picturePage);
     auto *slices = new QCheckBox(QStringLiteral("Slice / VOP / Frame OBU 分区"), picturePage);
+    grid->setObjectName("blockGrid");slices->setObjectName("sliceOverlay");
     auto *qpOverlay = new QCheckBox(QStringLiteral("QP 热力图"), picturePage);
     qpOverlay->setObjectName(QStringLiteral("qpOverlay"));
     grid->setChecked(true);
@@ -539,6 +553,14 @@ void MainWindow::buildUi() {
     overlayTools->addWidget(grid);
     overlayTools->addWidget(slices);
     overlayTools->addWidget(qpOverlay);
+    m_rawPlane=new QComboBox(picturePage);m_rawPlane->setObjectName("rawPlane");m_rawPlane->hide();
+    overlayTools->addWidget(m_rawPlane);
+    m_rawSettings=new QToolButton(picturePage);m_rawSettings->setText(QStringLiteral("修改原始图像参数"));m_rawSettings->hide();
+    overlayTools->addWidget(m_rawSettings);
+    connect(m_rawSettings,&QToolButton::clicked,this,[this]{if(m_stream&&m_stream->codec==Codec::Raw)openFile(m_stream->filePath);});
+    connect(m_rawPlane,qOverload<int>(&QComboBox::currentIndexChanged),this,[this](int plane){
+        if(m_stream&&m_stream->codec==Codec::Raw&&plane>=0&&m_currentFrame>=0){m_previews->setRawPlane(plane);m_previews->requestFrame(m_currentFrame);}
+    });
     overlayTools->addStretch(1);
     auto *previewZoomOut = new QToolButton(picturePage);
     previewZoomOut->setText(QStringLiteral("−"));
@@ -623,6 +645,17 @@ void MainWindow::buildUi() {
 
     m_summary = new QTextBrowser(m_tabs);
     m_tabs->addTab(m_summary, QStringLiteral("摘要 / 诊断"));
+    auto *qualityTabs=new QTabWidget(m_tabs);
+    qualityTabs->setObjectName("qualityAssessmentTabs");
+    m_psnr=new PsnrPanel(qualityTabs);
+    m_piqe=new PiqePanel(qualityTabs);
+    auto addQualityPage=[qualityTabs](QWidget *panel,const QString &title){
+        auto *scroll=new QScrollArea(qualityTabs);scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);scroll->setWidget(panel);qualityTabs->addTab(scroll,title);
+    };
+    addQualityPage(m_psnr,QStringLiteral("有参考 · PSNR"));
+    addQualityPage(m_piqe,QStringLiteral("无参考 · PIQE"));
+    m_tabs->addTab(qualityTabs,QStringLiteral("画质评估"));
     mainSplit->addWidget(m_tabs);
     mainSplit->setStretchFactor(0, 5);
     mainSplit->setStretchFactor(1, 4);
@@ -687,7 +720,7 @@ void MainWindow::buildMenus() {
     auto *fileMenu = menuBar()->addMenu(QStringLiteral("文件"));
     auto *viewMenu = menuBar()->addMenu(QStringLiteral("视图"));
 #endif
-    auto *open = fileMenu->addAction(QStringLiteral("打开码流…"));
+    auto *open = fileMenu->addAction(QStringLiteral("打开文件…"));
     open->setShortcut(QKeySequence::Open);
     connect(open, &QAction::triggered, this, &MainWindow::chooseFile);
     auto *quit = fileMenu->addAction(QStringLiteral("退出"));
@@ -698,6 +731,7 @@ void MainWindow::buildMenus() {
     frames->setShortcut(QKeySequence(QStringLiteral("Ctrl+1")));
     connect(frames, &QAction::triggered, this, [this] { m_mode->setCurrentIndex(0); });
     auto *nals = viewMenu->addAction(QStringLiteral("码流单元视图"));
+    nals->setObjectName("nalViewAction");
     nals->setShortcut(QKeySequence(QStringLiteral("Ctrl+2")));
     connect(nals, &QAction::triggered, this, [this] { m_mode->setCurrentIndex(1); });
     auto *boxes = viewMenu->addAction(QStringLiteral("MP4 文件视图"));
@@ -775,8 +809,8 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
 void MainWindow::chooseFile() {
     QSettings settings;
     const QString start = settings.value(QStringLiteral("lastDirectory"), QDir::homePath()).toString();
-    const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("打开 MP4 / H.264 / H.265 / MPEG-4 / AV1 视频"), start,
-        QStringLiteral("支持的视频 (*.mp4 *.mov *.h264 *.264 *.avc *.h265 *.265 *.hevc *.m4v *.mp4v *.obu *.av1 *.ivf);;MP4 / MOV (*.mp4 *.mov);;视频裸码流 (*.h264 *.264 *.avc *.h265 *.265 *.hevc *.m4v *.mp4v *.obu *.av1 *.ivf);;所有文件 (*.*)"));
+    const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("打开视频 / 原始图像"), start,
+        QStringLiteral("支持的视频与原始图像 (*.mp4 *.mov *.h264 *.264 *.avc *.h265 *.265 *.hevc *.m4v *.mp4v *.obu *.av1 *.ivf *.yuv *.raw *.rgb *.rgba *.argb *.i420 *.nv12 *.nv21 *.yuy2 *.yuyv *.uyvy *.p010);;原始像素 (*.yuv *.raw *.rgb *.rgba *.argb *.i420 *.nv12 *.nv21 *.yuy2 *.yuyv *.uyvy *.p010);;所有文件 (*)"));
     if (!path.isEmpty()) openFile(path);
 }
 
@@ -789,6 +823,22 @@ void MainWindow::openFile(const QString &path) {
     if (!info.exists() || !info.isFile()) {
         QMessageBox::warning(this, QStringLiteral("无法打开"), QStringLiteral("文件不存在：\n%1").arg(path));
         return;
+    }
+    auto kind=detectImportKind(path);
+    if(kind==ImportKind::Unknown){
+        QMessageBox choice(QMessageBox::Question,QStringLiteral("选择导入方式"),QStringLiteral("无法可靠识别此文件。请选择原始像素（需设置格式和尺寸）或编码码流。"),QMessageBox::Cancel,this);
+        auto *raw=choice.addButton(QStringLiteral("原始像素"),QMessageBox::AcceptRole);
+        auto *encoded=choice.addButton(QStringLiteral("编码码流"),QMessageBox::ActionRole);
+        choice.exec();
+        if(choice.clickedButton()==raw)kind=ImportKind::Raw;
+        else if(choice.clickedButton()==encoded)kind=ImportKind::Bitstream;
+        else return;
+    }
+    std::optional<RawVideoFormat> rawFormat;
+    if(kind==ImportKind::Raw){
+        std::optional<RawVideoFormat> initial;
+        if(m_stream&&m_stream->codec==Codec::Raw&&m_stream->filePath==info.absoluteFilePath())initial=m_stream->rawFormat;
+        rawFormat=configureRawVideo(this,path,initial);if(!rawFormat)return;
     }
     m_lastPath = info.absoluteFilePath();
     QSettings().setValue(QStringLiteral("lastDirectory"), info.absolutePath());
@@ -803,6 +853,8 @@ void MainWindow::openFile(const QString &path) {
     m_leftStack->setCurrentWidget(m_table);
     m_fileTree->clear();
     m_previews->setStream({});
+    m_psnr->setStream({});
+    m_piqe->setStream({});
     m_hevcCuProvider->setStream({});
     m_av1BlockProvider->setStream({});
     m_timeline->setStream({});
@@ -811,7 +863,8 @@ void MainWindow::openFile(const QString &path) {
     m_macroView->setStream({});
     m_currentFrame = -1;
     clearDetails(QStringLiteral("正在分析码流…"));
-    m_watcher.setFuture(QtConcurrent::run([path = m_lastPath] { return BitstreamParser::parseFile(path); }));
+    if(rawFormat)setActivityStatus(QStringLiteral("正在建立原始图像帧索引…"));
+    m_watcher.setFuture(QtConcurrent::run([path = m_lastPath,rawFormat] { return rawFormat?openRawVideo(path,*rawFormat):BitstreamParser::parseFile(path); }));
 }
 
 void MainWindow::parseFinished() {
@@ -825,6 +878,8 @@ void MainWindow::parseFinished() {
     }
     m_model->setStream(m_stream);
     m_previews->setStream(m_stream);
+    m_psnr->setStream(m_stream);
+    m_piqe->setStream(m_stream);
     m_hevcCuProvider->setStream(m_stream);
     m_av1BlockProvider->setStream(m_stream);
     m_motionProvider->setStream(m_stream);
@@ -832,6 +887,16 @@ void MainWindow::parseFinished() {
     m_macroView->setStream(m_stream);
     const bool mpeg4 = m_stream->codec == Codec::Mpeg4Visual;
     const bool av1 = m_stream->codec == Codec::Av1;
+    const bool raw = m_stream->codec == Codec::Raw;
+    if(auto *action=findChild<QAction *>("nalViewAction"))action->setEnabled(!raw);
+    m_mode->setEnabled(!raw);
+    for(const auto &name:{"blockGrid","sliceOverlay","qpOverlay"})if(auto *widget=findChild<QCheckBox *>(name))widget->setVisible(!raw);
+    m_rawPlane->blockSignals(true);m_rawPlane->clear();
+    m_rawPlane->addItems(m_stream->rawFormat.rgb()?QStringList{QStringLiteral("彩色"),"R","G","B","A"}:QStringList{QStringLiteral("彩色"),"Y","U","V"});
+    m_rawPlane->blockSignals(false);m_rawPlane->setVisible(raw);m_rawSettings->setVisible(raw);
+    for(QWidget *page:{static_cast<QWidget *>(m_slices),static_cast<QWidget *>(m_syntax),static_cast<QWidget *>(m_references),static_cast<QWidget *>(m_hex)})m_tabs->setTabVisible(m_tabs->indexOf(page),!raw);
+    if(raw)m_tabs->setCurrentIndex(0);
+    for(int column:{2,4,7})m_table->setColumnHidden(column,raw);
     if (auto *qpOverlay = findChild<QCheckBox *>(QStringLiteral("qpOverlay"))) {
         qpOverlay->setEnabled(true);
         qpOverlay->setText(av1 ? QStringLiteral("QIndex 热力图")
@@ -840,12 +905,12 @@ void MainWindow::parseFinished() {
             ? QStringLiteral("按 libaom inspection 导出的真实块级 QIndex 着色：蓝色较低，红色较高")
             : QStringLiteral("按实际解码 QP 着色：蓝色较低，红色较高"));
     }
-    m_tabs->setTabText(0, av1 ? QStringLiteral("画面 / Superblock") : QStringLiteral("画面 / 宏块"));
+    m_tabs->setTabText(0, raw?QStringLiteral("画面 / 像素"):(av1 ? QStringLiteral("画面 / Superblock") : QStringLiteral("画面 / 宏块")));
     m_mode->setItemText(1, mpeg4 ? QStringLiteral("起始码单元视图") : (av1 ? QStringLiteral("OBU 视图") : QStringLiteral("NAL 视图")));
     m_tabs->setTabText(m_tabs->indexOf(m_slices), mpeg4 ? QStringLiteral("VOP") : (av1 ? QStringLiteral("Frame Header") : QStringLiteral("Slice")));
     const bool avc = m_stream->codec == Codec::Avc;
     if (avc && m_tabs->currentWidget() == m_cuTree) m_tabs->setCurrentIndex(0);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_cuTree), !avc);
+    m_tabs->setTabVisible(m_tabs->indexOf(m_cuTree), !avc&&!raw);
     m_tabs->setTabText(m_tabs->indexOf(m_cuTree), av1 ? QStringLiteral("Superblock / Block") : QStringLiteral("CTU / CU"));
     m_cuTree->setHeaderLabels(av1
         ? QStringList{QStringLiteral("Superblock / Coding Block"), QStringLiteral("位置"),
@@ -865,16 +930,19 @@ void MainWindow::parseFinished() {
         populateFileView();
     }
     updateMetrics();
+    setViewMode(0);
     setActivityStatus(QStringLiteral("解析完成 · %1 帧 · %2 个%3%4 · 预览将按可见范围加载")
         .arg(m_stream->frames.size()).arg(m_stream->nals.size())
         .arg(mpeg4 ? QStringLiteral("起始码单元") : (av1 ? QStringLiteral(" OBU") : QStringLiteral(" NAL")))
         .arg(m_stream->containerFile ? QStringLiteral(" · %1 个顶层 MP4 Box").arg(m_stream->boxes.size()) : QString()));
+    if(raw)setActivityStatus(QStringLiteral("原始图像导入完成 · %1 帧 · 按需读取，无需解码 · 尾部忽略 %2 字节").arg(m_stream->frames.size()).arg(m_stream->rawTrailingBytes));
     if (m_preferFileView && m_stream->containerFile) m_mode->setCurrentIndex(2);
     else if (!m_stream->frames.isEmpty()) selectFrame(0);
     QTimer::singleShot(120, this, &MainWindow::updateVisiblePreviews);
 }
 
 void MainWindow::setViewMode(int index) {
+    if(m_stream&&m_stream->codec==Codec::Raw&&index!=0){m_mode->setCurrentIndex(0);return;}
     if (index == 2 && m_stream && m_stream->containerFile) {
         m_leftStack->setCurrentWidget(m_fileTree);
         m_typeFilter->clear();
@@ -897,6 +965,11 @@ void MainWindow::setViewMode(int index) {
     m_model->setMode(index == 0 ? FrameTableModel::Mode::Frames : FrameTableModel::Mode::Nals);
     m_typeFilter->clear();
     m_typeFilter->addItem(QStringLiteral("全部类型"), QString());
+    if(m_stream&&m_stream->codec==Codec::Raw){
+        m_typeFilter->setEnabled(false);m_search->setPlaceholderText(QStringLiteral("搜索帧号、偏移…"));
+        m_table->setColumnWidth(1,112);m_table->setColumnWidth(3,112);m_table->setColumnWidth(5,90);m_table->setColumnWidth(6,110);
+        updateFilters();return;
+    }
     if (index == 0) {
         m_typeFilter->addItem(m_stream && m_stream->codec == Codec::Mpeg4Visual
             ? QStringLiteral("I-VOP 随机访问") : (m_stream && m_stream->codec == Codec::Av1
@@ -974,6 +1047,8 @@ void MainWindow::showFileBox(QTreeWidgetItem *item)
 {
     if (!item || !m_stream || !m_stream->containerFile)
         return;
+    m_psnr->setFrame(-1);
+    m_piqe->setFrame(-1);
     const qint64 offset = item->data(0, Qt::UserRole).toLongLong();
     const qint64 size = item->data(0, Qt::UserRole + 1).toLongLong();
     const Mp4BoxInfo *selected = nullptr;
@@ -1059,16 +1134,24 @@ void MainWindow::showFrame(int frameIndex) {
     const FrameInfo &frame = m_stream->frames.at(frameIndex);
     if (frameIndex != m_currentFrame) m_motionProvider->cancel();
     m_currentFrame = frameIndex;
+    m_psnr->setFrame(frameIndex);
+    m_piqe->setFrame(frameIndex);
     refreshStatus();
     m_macroView->setFrame(frameIndex);
     const QImage cached = m_model->thumbnail(frameIndex);
     if (!cached.isNull()) m_macroView->setFrameImage(frameIndex, cached);
-    if (cached.isNull()) {
+    if (cached.isNull() || m_stream->codec==Codec::Raw) {
         m_previews->requestFrame(frameIndex);
     }
     else requestCurrentBlockData(frameIndex);
     if (!cached.isNull() && m_previews->isIdle()) requestVisibleBlockData();
     m_timeline->setSelectedFrame(frameIndex);
+    if(m_stream->codec==Codec::Raw){
+        updateFrameStatistics(frameIndex);
+        m_unitInfo->setText(QStringLiteral("滚轮缩放 · 拖拽平移 · 悬停查看原始像素分量；时间根据设置的帧率计算"));
+        updateVisiblePreviews();
+        return;
+    }
     updateCuTree(frameIndex);
 
     m_slices->clear();
@@ -1197,6 +1280,8 @@ void MainWindow::showNal(int nalIndex) {
     const NalUnit &nal = m_stream->nals.at(nalIndex);
     int owner = -1;
     for (const FrameInfo &frame : m_stream->frames) if (frame.nalIndices.contains(nalIndex)) { owner = frame.index; break; }
+    m_psnr->setFrame(owner);
+    m_piqe->setFrame(owner);
     if (owner >= 0) {
         if (owner != m_currentFrame) m_motionProvider->cancel();
         m_currentFrame = owner;
@@ -1327,6 +1412,12 @@ void MainWindow::updateFrameStatistics(int frameIndex)
     if (!m_stream || !m_frameStats || frameIndex < 0 || frameIndex >= m_stream->frames.size())
         return;
     const FrameInfo &frame = m_stream->frames.at(frameIndex);
+    if(m_stream->codec==Codec::Raw){
+        const auto &f=m_stream->rawFormat;const auto layout=rawLayout(f,-1);
+        m_frameStats->setHtml(QStringLiteral("当前帧 <b>F%1</b> · %2 · %3 × %4 · %5-bit<br>偏移 %6 · 每帧 %7 字节 · 时间 %8 秒<br>行跨度 %9 / %10 / %11 · %12")
+            .arg(frameIndex).arg(f.pixelFormat).arg(f.width).arg(f.height).arg(f.depth()).arg(frame.offset).arg(frame.size).arg(frame.pts,0,'f',3)
+            .arg(layout.strides[0]).arg(layout.strides[1]).arg(layout.strides[2]).arg(f.rgb()?QStringLiteral("RGBA 分量，无编码宏块"):f.matrix+(f.fullRange?QStringLiteral(" 全范围"):QStringLiteral(" 有限范围"))));return;
+    }
     const QString unitName = m_stream->codec == Codec::Hevc
         ? QStringLiteral("CTU 根单元") : (m_stream->codec == Codec::Av1
             ? QStringLiteral("Superblock 根单元") : QStringLiteral("宏块"));
@@ -1794,6 +1885,15 @@ void MainWindow::populateCuTreeChildren(QTreeWidgetItem *root)
 
 void MainWindow::updateMetrics() {
     if (!m_stream) return;
+    if(m_stream->codec==Codec::Raw){
+        const auto &f=m_stream->rawFormat;
+        m_codecMetric->setText(QStringLiteral("原始像素 · 无压缩<br><b>%1</b>").arg(f.pixelFormat));m_codecMetric->setToolTip(QStringLiteral("原始图像不包含编码头、QP、运动矢量或参考关系"));
+        m_resolutionMetric->setText(QStringLiteral("分辨率<br><b>%1 × %2</b> · %3-bit").arg(f.width).arg(f.height).arg(f.depth()));
+        m_frameMetric->setText(QStringLiteral("完整帧数 / 每帧<br><b>%1</b> 帧 · %2").arg(m_stream->frames.size()).arg(formatBytes(m_stream->rawFrameBytes)));
+        m_rateMetric->setText(QStringLiteral("设定帧率 / 时长<br><b>%1 fps</b> · %2 s").arg(f.fps,0,'f',3).arg(m_stream->duration,0,'f',3));
+        m_summary->setHtml(QStringLiteral("<h2>原始图像</h2><p>%1</p><p>%2 · %3 × %4<br>按设置的格式直接读取，不进行码流解码。时间由帧号与设定帧率计算。<br>文件头跳过 %5 字节，尾部忽略 %6 字节。<br>RGBA / ARGB 按字节顺序、非预乘 Alpha；P010 小端、高 10 位。预览输出 8-bit，不执行 HDR 色调映射。</p>")
+            .arg(m_stream->fileName.toHtmlEscaped(),f.pixelFormat).arg(f.width).arg(f.height).arg(f.headerBytes).arg(m_stream->rawTrailingBytes));return;
+    }
     const QString chroma = m_stream->chroma == 1 ? QStringLiteral("4:2:0") : m_stream->chroma == 2 ? QStringLiteral("4:2:2") : m_stream->chroma == 3 ? QStringLiteral("4:4:4") : QStringLiteral("Mono");
     const QString profileText = (m_stream->codec == Codec::Mpeg4Visual || m_stream->codec == Codec::Av1)
         ? m_stream->profileName.toHtmlEscaped()
@@ -1816,6 +1916,8 @@ void MainWindow::updateMetrics() {
 }
 
 void MainWindow::clearDetails(const QString &message) {
+    m_psnr->setFrame(-1);
+    m_piqe->setFrame(-1);
     m_currentFrame = -1;
     refreshStatus();
     if (m_frameStats)

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "bitstreamtypes.h"
+#include "rawvideo.h"
+#include <QFutureWatcher>
 
 #include <QObject>
 #include <QProcess>
@@ -21,9 +23,11 @@ public:
     void forgetFrame(int frameIndex);
     QString ffmpegPath() const;
     bool isIdle() const;
+    void setRawPlane(int plane) { m_rawPlane = plane; }
 
 Q_SIGNALS:
     void thumbnailReady(int frameIndex, const QImage &image);
+    void rawFrameReady(int frameIndex, const QImage &image, const QByteArray &bytes);
     void decodedUnitsReady(int frameIndex, const QVector<DecodedUnitInfo> &units);
     void decodedUnitsUnavailable(int frameIndex, const QString &reason);
     void statusChanged(const QString &status);
@@ -65,6 +69,12 @@ private:
     QString m_activePrefix;
     QString m_processIoError;
     QTimer m_queueTimer;
+    QFutureWatcher<RawFrameResult> m_rawWatcher;
+    std::shared_ptr<std::atomic_bool> m_rawStop;
+    bool m_rawBusy = false;
+    bool m_rawActiveFull = false;
+    int m_rawFullFrame = -1;
+    int m_rawPlane = 0;
 };
 
 } // namespace bitscope

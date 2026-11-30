@@ -11,6 +11,7 @@
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <QtConcurrent>
 
 #include <algorithm>
 #include <cmath>
@@ -22,11 +23,28 @@ PreviewProvider::PreviewProvider(QObject *parent) : QObject(parent) {
     connect(&m_queueTimer,&QTimer::timeout,this,&PreviewProvider::processQueue);
     connect(&m_process,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),this,&PreviewProvider::processFinished);
     connect(&m_process,&QProcess::errorOccurred,this,&PreviewProvider::processError);
+    // One raw read/conversion at a time. A canceled job retains its token until
+    // completion; no new job starts before its finished callback, so old results
+    // can never be applied to a newly opened stream or a newer plane selection.
+    connect(&m_rawWatcher,&QFutureWatcher<RawFrameResult>::finished,this,[this]{
+        m_rawBusy=false;
+        const auto r=m_rawWatcher.result();
+        if(m_rawStop&&!m_rawStop->load()) {
+            if(!r.error.isEmpty()) {m_failed.insert(r.index);Q_EMIT previewFailed(r.index,r.error);}
+            else if(!r.image.isNull()) {
+                m_pending.remove(r.index);
+                m_cached.insert(r.index);
+                Q_EMIT thumbnailReady(r.index,r.thumbnail);
+                if(m_rawActiveFull)Q_EMIT rawFrameReady(r.index,r.image,r.bytes);
+            }
+        }
+        if(!m_pending.isEmpty())m_queueTimer.start();else Q_EMIT queueIdle();
+    });
 }
 
-PreviewProvider::~PreviewProvider(){if(m_process.state()!=QProcess::NotRunning){m_process.kill();m_process.waitForFinished(1000);}}
+PreviewProvider::~PreviewProvider(){if(m_rawStop)m_rawStop->store(true);m_rawWatcher.waitForFinished();if(m_process.state()!=QProcess::NotRunning){m_process.kill();m_process.waitForFinished(1000);}}
 
-void PreviewProvider::setStream(StreamPtr stream){if(m_process.state()!=QProcess::NotRunning){m_cancelled=true;m_process.kill();m_process.waitForFinished(1000);m_cancelled=false;}m_stream=std::move(stream);m_pending.clear();m_cached.clear();m_failed.clear();m_activeRequested.clear();m_activeOutputOrder.clear();m_priorityFrame=-1;clearActiveFiles();}
+void PreviewProvider::setStream(StreamPtr stream){if(m_rawStop)m_rawStop->store(true);m_rawFullFrame=-1;m_rawPlane=0;if(m_process.state()!=QProcess::NotRunning){m_cancelled=true;m_process.kill();m_process.waitForFinished(1000);m_cancelled=false;}m_stream=std::move(stream);m_pending.clear();m_cached.clear();m_failed.clear();m_activeRequested.clear();m_activeOutputOrder.clear();m_priorityFrame=-1;clearActiveFiles();}
 
 namespace {
 
@@ -83,9 +101,9 @@ QString PreviewProvider::ffmpegPath() const {
     return QStandardPaths::findExecutable(name);
 }
 
-void PreviewProvider::requestFrame(int frameIndex){m_pending.clear();m_failed.remove(frameIndex);if(m_process.state()!=QProcess::NotRunning&&m_activeRequested.contains(frameIndex))return;m_priorityFrame=frameIndex;if(m_process.state()!=QProcess::NotRunning){m_cancelled=true;m_process.kill();m_activeRequested.clear();}requestRange(frameIndex,frameIndex);}
+void PreviewProvider::requestFrame(int frameIndex){m_pending.clear();m_failed.remove(frameIndex);if(m_stream&&m_stream->codec==Codec::Raw){if(m_rawStop)m_rawStop->store(true);m_cached.remove(frameIndex);m_rawFullFrame=frameIndex;}if(m_process.state()!=QProcess::NotRunning&&m_activeRequested.contains(frameIndex))return;m_priorityFrame=frameIndex;if(m_process.state()!=QProcess::NotRunning){m_cancelled=true;m_process.kill();m_activeRequested.clear();}requestRange(frameIndex,frameIndex);}
 void PreviewProvider::forgetFrame(int frameIndex){m_cached.remove(frameIndex);}
-bool PreviewProvider::isIdle() const{return m_pending.isEmpty()&&m_process.state()==QProcess::NotRunning&&!m_queueTimer.isActive();}
+bool PreviewProvider::isIdle() const{return !m_rawBusy&&m_pending.isEmpty()&&m_process.state()==QProcess::NotRunning&&!m_queueTimer.isActive();}
 
 void PreviewProvider::requestRange(int first,int last){if(!m_stream||m_stream->frames.isEmpty())return;const int finalFrame=int(m_stream->frames.size())-1;first=std::clamp(first,0,finalFrame);last=std::clamp(last,first,finalFrame);for(int i=first;i<=last;++i)if(!m_cached.contains(i)&&!m_failed.contains(i))m_pending.insert(i);if(!m_pending.isEmpty()&&m_process.state()==QProcess::NotRunning)m_queueTimer.start();}
 
@@ -172,7 +190,15 @@ void PreviewProvider::failActivePreviews(const QString &reason)
     }
 }
 
-void PreviewProvider::processQueue(){if(!m_stream||m_pending.isEmpty()||m_process.state()!=QProcess::NotRunning)return;const QString executable=ffmpegPath();if(executable.isEmpty()){const auto pending=m_pending;m_pending.clear();const QString reason=QStringLiteral("未找到 FFmpeg。macOS 可执行 brew install ffmpeg；也可把 ffmpeg 放到应用旁边，或设置 BITSCOPE_FFMPEG。 ");for(int i:pending){m_failed.insert(i);Q_EMIT previewFailed(i,reason);}Q_EMIT statusChanged(QStringLiteral("预览不可用：未找到 FFmpeg（码流分析不受影响）"));Q_EMIT queueIdle();return;}
+void PreviewProvider::processQueue(){if(!m_stream||m_pending.isEmpty()||m_process.state()!=QProcess::NotRunning||m_rawBusy)return;
+    if(m_stream->codec==Codec::Raw){
+        const int index=m_pending.contains(m_priorityFrame)?m_priorityFrame:*std::min_element(m_pending.begin(),m_pending.end());
+        m_pending.remove(index);m_rawActiveFull=index==m_rawFullFrame;
+        m_rawStop=std::make_shared<std::atomic_bool>(false);m_rawBusy=true;
+        m_rawWatcher.setFuture(QtConcurrent::run([stream=m_stream,index,full=m_rawActiveFull,stop=m_rawStop,plane=m_rawPlane]{return readRawFrame(stream,index,full,stop,full?plane:0);}));
+        return;
+    }
+    const QString executable=ffmpegPath();if(executable.isEmpty()){const auto pending=m_pending;m_pending.clear();const QString reason=QStringLiteral("未找到 FFmpeg。macOS 可执行 brew install ffmpeg；也可把 ffmpeg 放到应用旁边，或设置 BITSCOPE_FFMPEG。 ");for(int i:pending){m_failed.insert(i);Q_EMIT previewFailed(i,reason);}Q_EMIT statusChanged(QStringLiteral("预览不可用：未找到 FFmpeg（码流分析不受影响）"));Q_EMIT queueIdle();return;}
     QList<int> sorted=m_pending.values();std::sort(sorted.begin(),sorted.end());const int anchor=m_pending.contains(m_priorityFrame)?m_priorityFrame:sorted.first();m_priorityFrame=-1;m_activeStart=nearestStart(anchor);m_activeRequested.clear();m_activeEnd=anchor;
     for(int index:sorted){if(nearestStart(index)==m_activeStart&&index<=anchor+64){m_activeRequested.push_back(index);m_activeEnd=std::max(m_activeEnd,index);}}
     for(int index:m_activeRequested)m_pending.remove(index);

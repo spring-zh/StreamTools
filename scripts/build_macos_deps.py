@@ -42,7 +42,8 @@ def build_ffmpeg(work, aom_prefix, jobs, archive=None):
     env = dict(os.environ, PKG_CONFIG_LIBDIR=str(aom_prefix / "lib/pkgconfig"), PKG_CONFIG_PATH="",
                TMPDIR=str(temporary))
     # Only the functionality used by BitScope: all four decoders, MP4/raw input
-    # and scaled JPEG output. No Homebrew runtime or optional system codec libs.
+    # and scaled JPEG / native raw-pixel output (on-demand frame PSNR).
+    # No Homebrew runtime or optional system codec libs.
     prefix = work / "ffmpeg-prefix"
     options = [f"--prefix={prefix}", "--disable-autodetect", "--disable-shared", "--enable-static", "--disable-network",
                "--disable-doc", "--disable-debug", "--disable-ffplay", "--disable-ffprobe",
@@ -50,8 +51,8 @@ def build_ffmpeg(work, aom_prefix, jobs, archive=None):
                "--enable-decoder=h264,hevc,mpeg4,libaom_av1",
                "--enable-parser=h264,hevc,mpeg4video,av1",
                "--enable-demuxer=mov,h264,hevc,m4v,ivf,av1,obu",
-               "--enable-muxer=image2", "--enable-encoder=mjpeg",
-               "--enable-filter=scale,format,null,buffer,buffersink,select", "--enable-protocol=file,pipe",
+               "--enable-muxer=image2,rawvideo", "--enable-encoder=mjpeg,rawvideo",
+               "--enable-filter=scale,format,null,buffer,buffersink,select,showinfo", "--enable-protocol=file,pipe",
                "--enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,av1_frame_merge,av1_frame_split"]
     run([source / "configure", *options], env=env, cwd=build)
     run(["make", "-j", jobs, "ffmpeg"], env=env, cwd=build)

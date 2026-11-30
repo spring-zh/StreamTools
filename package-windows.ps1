@@ -71,7 +71,7 @@ foreach ($entry in @(@($FFmpeg, $package), @($HevcAnalyzer, "$package/tools"), @
         Copy-Item -LiteralPath $dll.FullName -Destination $destination
     }
 }
-Copy-Item -LiteralPath "$PSScriptRoot/third_party/hevc-cu-analyzer", "$PSScriptRoot/third_party/aom-inspection", "$PSScriptRoot/third_party/ffmpeg-motion" -Destination "$package/licenses" -Recurse
+Copy-Item -LiteralPath "$PSScriptRoot/third_party/hevc-cu-analyzer", "$PSScriptRoot/third_party/aom-inspection", "$PSScriptRoot/third_party/ffmpeg-motion", "$PSScriptRoot/third_party/piqe" -Destination "$package/licenses" -Recurse
 if ($dependencyInfo) {
     Get-ChildItem -LiteralPath $dependencyInfo.MotionNotices | Copy-Item -Destination "$package/licenses/ffmpeg-motion" -Recurse
     Copy-Item -LiteralPath $dependencyInfo.Manifest -Destination "$package/licenses/dependencies.json"

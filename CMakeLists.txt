@@ -18,6 +18,19 @@ set(CMAKE_AUTOMOC_COMPILER_PREDEFINES OFF)
 
 qt_add_executable(BitScopeQt
     src/main.cpp
+    src/rawformat.h
+    src/rawvideo.h
+    src/rawvideo.cpp
+    src/rawimportdialog.h
+    src/rawimportdialog.cpp
+    src/framepsnr.h
+    src/framepsnr.cpp
+    src/psnrpanel.h
+    src/psnrpanel.cpp
+    src/piqe.h
+    src/piqe.cpp
+    src/piqepanel.h
+    src/piqepanel.cpp
     src/platformwindow.h
     src/windowtitlebar.h
     src/windowtitlebar.cpp
@@ -56,6 +69,14 @@ if(WIN32)
     target_link_libraries(BitScopeQt PRIVATE user32)
 endif()
 
+if(APPLE)
+    set(_piqe_notices "$<TARGET_BUNDLE_CONTENT_DIR:BitScopeQt>/Resources/licenses/piqe")
+else()
+    set(_piqe_notices "$<TARGET_FILE_DIR:BitScopeQt>/licenses/piqe")
+endif()
+add_custom_command(TARGET BitScopeQt POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/third_party/piqe" "${_piqe_notices}"
+    VERBATIM)
 set(BITSCOPE_HEVC_ANALYZER "" CACHE FILEPATH
     "Optional HM_180 analyzer executable to bundle for HEVC CU-tree extraction")
 set(BITSCOPE_AVC_MOTION_EXECUTABLE "" CACHE FILEPATH "H264 / MPEG4 motion-vector extraction helper")
@@ -182,7 +203,7 @@ if(BITSCOPE_BUILD_TESTS)
     list(FILTER _bitscope_ui_sources EXCLUDE REGEX "(^|/)main\\.cpp$")
     list(FILTER _bitscope_ui_sources EXCLUDE REGEX "platformwindow_(mac|win)\\.(mm|cpp)$")
     qt_add_executable(BitScopePreviewDiagnosticsTest
-        tests/previewdiagnostics_test.cpp ${_bitscope_ui_sources})
+        tests/previewdiagnostics_test.cpp tests/rawvideo_test.cpp tests/framepsnr_test.cpp tests/piqe_test.cpp ${_bitscope_ui_sources})
     target_include_directories(BitScopePreviewDiagnosticsTest PRIVATE src)
     target_link_libraries(BitScopePreviewDiagnosticsTest PRIVATE Qt6::Widgets Qt6::Concurrent)
     target_compile_definitions(BitScopePreviewDiagnosticsTest PRIVATE QT_NO_KEYWORDS)
@@ -208,7 +229,8 @@ if(BITSCOPE_BUILD_TESTS)
         src/previewprovider.cpp
     )
     target_include_directories(BitScopeMacroblockLogTest PRIVATE src)
-    target_link_libraries(BitScopeMacroblockLogTest PRIVATE Qt6::Core Qt6::Gui)
+    target_sources(BitScopeMacroblockLogTest PRIVATE src/rawvideo.cpp)
+    target_link_libraries(BitScopeMacroblockLogTest PRIVATE Qt6::Core Qt6::Gui Qt6::Concurrent)
     target_compile_definitions(BitScopeMacroblockLogTest PRIVATE QT_NO_KEYWORDS)
     add_test(NAME macroblock-log-parser COMMAND BitScopeMacroblockLogTest)
 
@@ -250,6 +272,7 @@ if(BITSCOPE_BUILD_TESTS)
         src/previewprovider.cpp
     )
     target_include_directories(BitScopePreviewSmoke PRIVATE src)
-    target_link_libraries(BitScopePreviewSmoke PRIVATE Qt6::Core Qt6::Gui)
+    target_sources(BitScopePreviewSmoke PRIVATE src/rawvideo.cpp)
+    target_link_libraries(BitScopePreviewSmoke PRIVATE Qt6::Core Qt6::Gui Qt6::Concurrent)
     target_compile_definitions(BitScopePreviewSmoke PRIVATE QT_NO_KEYWORDS)
 endif()

@@ -29,6 +29,8 @@ class MacroblockView;
 class PreviewProvider;
 class TimelineWidget;
 class AvcMotionProvider;
+class PsnrPanel;
+class PiqePanel;
 
 class MainWindow final : public QMainWindow {
     Q_OBJECT
@@ -89,6 +91,8 @@ private:
     QLabel *m_frameMetric = nullptr;
     QLabel *m_rateMetric = nullptr;
     QComboBox *m_mode = nullptr;
+    QComboBox *m_rawPlane = nullptr;
+    QToolButton *m_rawSettings = nullptr;
     QComboBox *m_typeFilter = nullptr;
     QLineEdit *m_search = nullptr;
     QTableView *m_table = nullptr;
@@ -103,6 +107,8 @@ private:
     QPlainTextEdit *m_hex = nullptr;
     QTextBrowser *m_references = nullptr;
     QTextBrowser *m_summary = nullptr;
+    PsnrPanel *m_psnr = nullptr;
+    PiqePanel *m_piqe = nullptr;
     QTabWidget *m_tabs = nullptr;
     TimelineWidget *m_timeline = nullptr;
     QProgressBar *m_progress = nullptr;
