@@ -24,6 +24,7 @@ qt_add_executable(BitScopeQt
     src/rawimportdialog.h
     src/rawimportdialog.cpp
     src/framepsnr.h
+    src/qualityorder.h
     src/framepsnr.cpp
     src/psnrpanel.h
     src/psnrpanel.cpp

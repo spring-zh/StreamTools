@@ -20,6 +20,8 @@ namespace bitscope {
 
 PreviewProvider::PreviewProvider(QObject *parent) : QObject(parent) {
     m_queueTimer.setSingleShot(true);m_queueTimer.setInterval(35);
+    m_fullTimeout.setSingleShot(true);m_fullTimeout.setInterval(30000);
+    connect(&m_fullTimeout,&QTimer::timeout,this,[this]{m_processIoError=QStringLiteral("原分辨率预览超过 30 秒，已停止；保留缩略图");m_process.kill();});
     connect(&m_queueTimer,&QTimer::timeout,this,&PreviewProvider::processQueue);
     connect(&m_process,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),this,&PreviewProvider::processFinished);
     connect(&m_process,&QProcess::errorOccurred,this,&PreviewProvider::processError);
@@ -44,7 +46,7 @@ PreviewProvider::PreviewProvider(QObject *parent) : QObject(parent) {
 
 PreviewProvider::~PreviewProvider(){if(m_rawStop)m_rawStop->store(true);m_rawWatcher.waitForFinished();if(m_process.state()!=QProcess::NotRunning){m_process.kill();m_process.waitForFinished(1000);}}
 
-void PreviewProvider::setStream(StreamPtr stream){if(m_rawStop)m_rawStop->store(true);m_rawFullFrame=-1;m_rawPlane=0;if(m_process.state()!=QProcess::NotRunning){m_cancelled=true;m_process.kill();m_process.waitForFinished(1000);m_cancelled=false;}m_stream=std::move(stream);m_pending.clear();m_cached.clear();m_failed.clear();m_activeRequested.clear();m_activeOutputOrder.clear();m_priorityFrame=-1;clearActiveFiles();}
+void PreviewProvider::setStream(StreamPtr stream){m_fullTimeout.stop();m_queueTimer.stop();m_fullCache.clear();m_fullLru.clear();m_fullBytes=0;if(m_rawStop)m_rawStop->store(true);m_rawFullFrame=-1;m_rawPlane=0;if(m_process.state()!=QProcess::NotRunning){m_cancelled=true;m_process.kill();m_process.waitForFinished(1000);m_cancelled=false;}m_stream=std::move(stream);m_pending.clear();m_cached.clear();m_failed.clear();m_activeRequested.clear();m_activeOutputOrder.clear();m_priorityFrame=-1;clearActiveFiles();}
 
 namespace {
 
@@ -101,7 +103,23 @@ QString PreviewProvider::ffmpegPath() const {
     return QStandardPaths::findExecutable(name);
 }
 
-void PreviewProvider::requestFrame(int frameIndex){m_pending.clear();m_failed.remove(frameIndex);if(m_stream&&m_stream->codec==Codec::Raw){if(m_rawStop)m_rawStop->store(true);m_cached.remove(frameIndex);m_rawFullFrame=frameIndex;}if(m_process.state()!=QProcess::NotRunning&&m_activeRequested.contains(frameIndex))return;m_priorityFrame=frameIndex;if(m_process.state()!=QProcess::NotRunning){m_cancelled=true;m_process.kill();m_activeRequested.clear();}requestRange(frameIndex,frameIndex);}
+void PreviewProvider::setFullResolutionMode(std::function<bool()> idleCheck){m_fullResolution=true;m_idleCheck=std::move(idleCheck);m_queueTimer.setInterval(220);}
+void PreviewProvider::cancelRequests(){m_pending.clear();m_queueTimer.stop();m_fullTimeout.stop();if(m_process.state()!=QProcess::NotRunning){m_cancelled=true;m_process.kill();}}
+void PreviewProvider::cacheFullFrame(int index,const QImage &image){
+    const qint64 limit=96*1024*1024,cost=image.sizeInBytes();
+    if(m_fullCache.contains(index)){m_fullBytes-=m_fullCache.take(index).sizeInBytes();m_fullLru.removeAll(index);}
+    if(cost>limit)return;
+    while(!m_fullLru.isEmpty()&&(m_fullLru.size()>=3||m_fullBytes+cost>limit)){const int old=m_fullLru.takeFirst();m_fullBytes-=m_fullCache.take(old).sizeInBytes();m_cached.remove(old);}
+    m_fullCache.insert(index,image);m_fullLru.append(index);m_fullBytes+=cost;
+}
+void PreviewProvider::requestFrame(int frameIndex){
+    if(m_fullResolution){
+        if(!m_stream||frameIndex<0||frameIndex>=m_stream->frames.size())return;
+        if(m_fullCache.contains(frameIndex)){cancelRequests();m_fullLru.removeAll(frameIndex);m_fullLru.append(frameIndex);Q_EMIT fullFrameReady(frameIndex,m_fullCache.value(frameIndex));return;}
+        m_cached.remove(frameIndex);
+    }
+    m_pending.clear();m_failed.remove(frameIndex);if(m_stream&&m_stream->codec==Codec::Raw){if(m_rawStop)m_rawStop->store(true);m_cached.remove(frameIndex);m_rawFullFrame=frameIndex;}if(m_process.state()!=QProcess::NotRunning&&!m_cancelled&&m_activeRequested.contains(frameIndex))return;m_priorityFrame=frameIndex;if(m_process.state()!=QProcess::NotRunning){m_cancelled=true;m_process.kill();m_activeRequested.clear();}requestRange(frameIndex,frameIndex);
+}
 void PreviewProvider::forgetFrame(int frameIndex){m_cached.remove(frameIndex);}
 bool PreviewProvider::isIdle() const{return !m_rawBusy&&m_pending.isEmpty()&&m_process.state()==QProcess::NotRunning&&!m_queueTimer.isActive();}
 
@@ -191,6 +209,10 @@ void PreviewProvider::failActivePreviews(const QString &reason)
 }
 
 void PreviewProvider::processQueue(){if(!m_stream||m_pending.isEmpty()||m_process.state()!=QProcess::NotRunning||m_rawBusy)return;
+    if(m_fullResolution&&m_idleCheck&&!m_idleCheck()){m_queueTimer.start();return;}
+    if(m_fullResolution&&(m_stream->width<=0||m_stream->height<=0||qint64(m_stream->width)*m_stream->height>16*1024*1024)){
+        const auto pending=m_pending;m_pending.clear();for(int index:pending)Q_EMIT previewFailed(index,QStringLiteral("原分辨率预览限制为 16M 像素；保留缩略图"));Q_EMIT queueIdle();return;
+    }
     if(m_stream->codec==Codec::Raw){
         const int index=m_pending.contains(m_priorityFrame)?m_priorityFrame:*std::min_element(m_pending.begin(),m_pending.end());
         m_pending.remove(index);m_rawActiveFull=index==m_rawFullFrame;
@@ -200,7 +222,7 @@ void PreviewProvider::processQueue(){if(!m_stream||m_pending.isEmpty()||m_proces
     }
     const QString executable=ffmpegPath();if(executable.isEmpty()){const auto pending=m_pending;m_pending.clear();const QString reason=QStringLiteral("未找到 FFmpeg。macOS 可执行 brew install ffmpeg；也可把 ffmpeg 放到应用旁边，或设置 BITSCOPE_FFMPEG。 ");for(int i:pending){m_failed.insert(i);Q_EMIT previewFailed(i,reason);}Q_EMIT statusChanged(QStringLiteral("预览不可用：未找到 FFmpeg（码流分析不受影响）"));Q_EMIT queueIdle();return;}
     QList<int> sorted=m_pending.values();std::sort(sorted.begin(),sorted.end());const int anchor=m_pending.contains(m_priorityFrame)?m_priorityFrame:sorted.first();m_priorityFrame=-1;m_activeStart=nearestStart(anchor);m_activeRequested.clear();m_activeEnd=anchor;
-    for(int index:sorted){if(nearestStart(index)==m_activeStart&&index<=anchor+64){m_activeRequested.push_back(index);m_activeEnd=std::max(m_activeEnd,index);}}
+    for(int index:sorted){if((!m_fullResolution||index==anchor)&&nearestStart(index)==m_activeStart&&index<=anchor+64){m_activeRequested.push_back(index);m_activeEnd=std::max(m_activeEnd,index);}}
     for(int index:m_activeRequested)m_pending.remove(index);
     m_activeOutputOrder.clear();
     for(int index=m_activeStart;index<=m_activeEnd;++index){
@@ -213,6 +235,19 @@ void PreviewProvider::processQueue(){if(!m_stream||m_pending.isEmpty()||m_proces
     if(m_stream->containerFile
         && (m_stream->codec==Codec::Avc||m_stream->codec==Codec::Hevc))
         std::stable_sort(m_activeOutputOrder.begin(),m_activeOutputOrder.end(),[this](int a,int b){return m_stream->frames.at(a).pts<m_stream->frames.at(b).pts;});
+    if(m_fullResolution&&m_stream->codec==Codec::Av1){
+        QVector<int> shown;
+        for(int index:m_activeOutputOrder){int count=0;for(int ni:m_stream->frames[index].sliceNalIndices){const auto &s=m_stream->nals[ni].slice;if(s.showFrame||s.showExistingFrame)++count;}if(count==1)shown.append(index);}
+        m_activeOutputOrder=shown;
+    }
+    if(m_fullResolution&&!m_stream->containerFile&&(m_stream->codec==Codec::Avc||m_stream->codec==Codec::Hevc)){
+        const bool known=std::all_of(m_activeOutputOrder.begin(),m_activeOutputOrder.end(),[this](int index){return m_stream->frames[index].hasPoc();});
+        const bool reordered=std::any_of(m_activeOutputOrder.begin(),m_activeOutputOrder.end(),[this](int index){return m_stream->frames[index].type=="B";});
+        const bool fields=std::any_of(m_activeOutputOrder.begin(),m_activeOutputOrder.end(),[this](int index){return m_stream->frames[index].structure.contains(QStringLiteral("场"));});
+        QSet<int> pocs;for(int index:m_activeOutputOrder)pocs.insert(m_stream->frames[index].poc);
+        if(fields||(reordered&&(!known||pocs.size()!=m_activeOutputOrder.size()))){failActivePreviews(QStringLiteral("无法可靠定位裸流显示顺序（场编码或 POC 不完整/重复），保留现有缩略图"));Q_EMIT queueIdle();return;}
+        if(known)std::stable_sort(m_activeOutputOrder.begin(),m_activeOutputOrder.end(),[this](int a,int b){return m_stream->frames[a].poc<m_stream->frames[b].poc;});
+    }
     const QString suffix=m_stream->codec==Codec::Avc?QStringLiteral("h264"):(m_stream->codec==Codec::Hevc?QStringLiteral("h265"):(m_stream->codec==Codec::Mpeg4Visual?QStringLiteral("m4v"):QStringLiteral("obu")));
     m_processIoError.clear();
     m_process.setProgram(executable);
@@ -235,6 +270,18 @@ void PreviewProvider::processQueue(){if(!m_stream||m_pending.isEmpty()||m_proces
         return;
     }
     const QString output=m_activePrefix+QStringLiteral("%05d.jpg");const QString fps=QString::number(m_stream->fps,'f',3);
+    if(m_fullResolution){
+        const int relative=m_activeOutputOrder.indexOf(anchor);
+        if(relative<0){failActivePreviews(QStringLiteral("当前帧没有可映射的显示画面；保留缩略图"));clearActiveFiles();Q_EMIT queueIdle();return;}
+        const QString demuxer=m_stream->codec==Codec::Avc?"h264":m_stream->codec==Codec::Hevc?"hevc":m_stream->codec==Codec::Mpeg4Visual?"m4v":"obu";
+        const QString flags=m_stream->codec==Codec::Mpeg4Visual?"+output_corrupt+low_delay":"+output_corrupt";
+        // Decode only the existing safe GOP segment; emit ONE lossless RGB frame.
+        // showinfo without checksums counts all outputs to detect skipped pictures.
+        m_process.setArguments({"-hide_banner","-nostdin","-nostats","-v","info","-threads","1","-probesize","32","-analyzeduration","0",
+            "-fflags","+genpts","-err_detect","ignore_err","-flags",flags,"-r",fps,"-f",demuxer,"-i",m_activeInput,"-an","-sn","-dn","-filter_threads","1",
+            "-vf",QStringLiteral("showinfo=checksum=0,select=eq(n\\,%1)").arg(relative),"-fps_mode","passthrough","-c:v","rawvideo","-threads","1","-pix_fmt","rgb24","-f","rawvideo","-y",m_activePrefix+"full.rgb"});
+        m_fullTimeout.start();m_process.start();return;
+    }
     const bool macroblockDebug=m_stream->codec==Codec::Avc||m_stream->codec==Codec::Mpeg4Visual;
     // Progress output uses carriage returns and can share a line with MB logs.
     QStringList args{QStringLiteral("-hide_banner"),QStringLiteral("-nostats"),QStringLiteral("-loglevel"),macroblockDebug?QStringLiteral("repeat+debug"):QStringLiteral("error")};
@@ -253,6 +300,7 @@ void PreviewProvider::processQueue(){if(!m_stream||m_pending.isEmpty()||m_proces
 
 void PreviewProvider::processFinished(int exitCode, QProcess::ExitStatus status)
 {
+    m_fullTimeout.stop();
     if (m_cancelled) {
         m_cancelled = false;
         clearActiveFiles();
@@ -264,6 +312,21 @@ void PreviewProvider::processFinished(int exitCode, QProcess::ExitStatus status)
     }
     const QByteArray stderrData = m_process.readAllStandardError();
     const QString stderrText = QString::fromLocal8Bit(stderrData).trimmed();
+    if(m_fullResolution){
+        int decoded=0;bool dimensionsMatch=false;
+        const int selected=m_activeRequested.isEmpty()?-1:m_activeOutputOrder.indexOf(m_activeRequested.first());
+        auto matches=QRegularExpression(QStringLiteral("\\bn:\\s*(\\d+)\\s+pts:[^\\n]*?\\bs:(\\d+)x(\\d+)")).globalMatch(stderrText);
+        while(matches.hasNext()){const auto match=matches.next();++decoded;if(match.captured(1).toInt()==selected)dimensionsMatch=match.captured(2).toInt()==m_stream->width&&match.captured(3).toInt()==m_stream->height;}
+        QFile file(m_activePrefix+"full.rgb");const qint64 expected=qint64(m_stream->width)*m_stream->height*3;
+        if(status!=QProcess::NormalExit||exitCode!=0||!m_processIoError.isEmpty()||!dimensionsMatch||decoded!=m_activeOutputOrder.size()||file.size()!=expected||!file.open(QIODevice::ReadOnly)){
+            failActivePreviews(failureReason(QStringLiteral("原分辨率预览未完成：退出码 %1；解码帧 %2/%3，像素字节 %4/%5；保留缩略图").arg(exitCode).arg(decoded).arg(m_activeOutputOrder.size()).arg(file.size()).arg(expected),stderrText));
+        }else{
+            const auto pixels=file.read(expected);QImage image(reinterpret_cast<const uchar *>(pixels.constData()),m_stream->width,m_stream->height,m_stream->width*3,QImage::Format_RGB888);
+            if(pixels.size()!=expected||image.isNull())failActivePreviews(QStringLiteral("原分辨率像素读取失败；保留缩略图"));
+            else for(int index:m_activeRequested){const auto copy=image.copy();cacheFullFrame(index,copy);Q_EMIT fullFrameReady(index,copy);}
+        }
+        file.close();clearActiveFiles();if(!m_pending.isEmpty())m_queueTimer.start();else Q_EMIT queueIdle();return;
+    }
     const bool mpeg4 = m_stream && m_stream->codec == Codec::Mpeg4Visual;
     const int imageCount = mpeg4 ? QDir(m_temp.path()).entryList(
         {QFileInfo(m_activePrefix).fileName() + QStringLiteral("*.jpg")}, QDir::Files).size() : -1;
@@ -479,6 +542,7 @@ QVector<QVector<DecodedUnitInfo>> PreviewProvider::parseAvcDecodedUnits(const QB
 
 void PreviewProvider::processError(QProcess::ProcessError error)
 {
+    m_fullTimeout.stop();
     if (m_cancelled) return;
     m_processIoError = m_process.errorString();
     if (error == QProcess::FailedToStart) {
@@ -489,6 +553,6 @@ void PreviewProvider::processError(QProcess::ProcessError error)
     }
 }
 
-void PreviewProvider::clearActiveFiles(){if(!m_activeInput.isEmpty())QFile::remove(m_activeInput);if(!m_activePrefix.isEmpty()){QDir dir(m_temp.path());const QString stem=QFileInfo(m_activePrefix).fileName();for(const QString &name:dir.entryList({stem+QStringLiteral("*.jpg")},QDir::Files))dir.remove(name);}m_activeInput.clear();m_activePrefix.clear();}
+void PreviewProvider::clearActiveFiles(){if(!m_activeInput.isEmpty())QFile::remove(m_activeInput);if(!m_activePrefix.isEmpty()){QDir dir(m_temp.path());const QString stem=QFileInfo(m_activePrefix).fileName();for(const QString &name:dir.entryList({stem+QStringLiteral("*.jpg"),stem+QStringLiteral("full.rgb")},QDir::Files))dir.remove(name);}m_activeInput.clear();m_activePrefix.clear();}
 
 } // namespace bitscope

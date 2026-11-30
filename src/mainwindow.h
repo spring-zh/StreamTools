@@ -62,6 +62,7 @@ private:
     void selectionChanged(const QModelIndex &current);
     void selectFrame(int frameIndex);
     void showFrame(int frameIndex);
+    void requestFullPreview();
     void showNal(int nalIndex);
     void updateVisiblePreviews();
     void requestCurrentBlockData(int frameIndex);
@@ -79,6 +80,7 @@ private:
     FrameTableModel *m_model = nullptr;
     QSortFilterProxyModel *m_proxy = nullptr;
     PreviewProvider *m_previews = nullptr;
+    PreviewProvider *m_fullPreviews = nullptr;
     HevcCuProvider *m_hevcCuProvider = nullptr;
     Av1BlockProvider *m_av1BlockProvider = nullptr;
     AvcMotionProvider *m_motionProvider = nullptr;
@@ -100,6 +102,7 @@ private:
     QTreeWidget *m_fileTree = nullptr;
     MacroblockView *m_macroView = nullptr;
     QLabel *m_unitInfo = nullptr;
+    QLabel *m_previewQuality = nullptr;
     QTextBrowser *m_frameStats = nullptr;
     QTreeWidget *m_slices = nullptr;
     QTreeWidget *m_cuTree = nullptr;

@@ -54,6 +54,11 @@ struct SliceInfo {
     bool pocValid = false;
     int pocLsb = -1;
     int pocBits = 0;
+    bool fieldPicture = false;
+    bool avcOrderHeaderValid = false;
+    bool mmco5 = false;
+    bool noOutputPrior = false;
+    int deltaPocBottom = 0;
     bool dependentSlice = false;
     int qpDelta = 0;
     int numRefL0 = 0;
@@ -226,6 +231,10 @@ struct ParameterSetInfo {
     int defaultL0 = 1;
     int defaultL1 = 1;
     int sliceGroups = 0;
+    bool bottomFieldPocPresent = false;
+    bool redundantPicCountPresent = false;
+    bool weightedPred = false;
+    int weightedBipred = 0;
     int timeIncrementResolution = 0;
     int timeIncrementBits = 1;
     int quantPrecision = 5;

@@ -1039,7 +1039,7 @@ ParameterSetInfo parseAvcSps(const QByteArray &payload) {
     int chroma = 1;
     if (QSet<int>{100,110,122,244,44,83,86,118,128,138,139,134,135}.contains(profile)) {
         chroma = int(br.ue()); sps.chroma = chroma; field(sps.fields,"chroma_format_idc",chroma,"ue(v)");
-        if (chroma == 3) field(sps.fields,"separate_colour_plane_flag",br.flag(),"u(1)");
+        if (chroma == 3) {sps.separateColourPlane=br.flag();field(sps.fields,"separate_colour_plane_flag",sps.separateColourPlane,"u(1)");}
         sps.bitDepth = int(br.ue()) + 8; field(sps.fields,"bit_depth_luma_minus8",sps.bitDepth - 8,"ue(v)");
         field(sps.fields,"bit_depth_chroma_minus8",int(br.ue()),"ue(v)");
         field(sps.fields,"qpprime_y_zero_transform_bypass_flag",br.flag(),"u(1)");
@@ -1079,12 +1079,12 @@ ParameterSetInfo parseAvcSps(const QByteArray &payload) {
 ParameterSetInfo parseAvcPps(const QByteArray &payload) {
     ParameterSetInfo pps; BitReader br(rbsp(payload,1));
     pps.id=int(br.ue());pps.parentId=int(br.ue());field(pps.fields,"pic_parameter_set_id",pps.id,"ue(v)");field(pps.fields,"seq_parameter_set_id",pps.parentId,"ue(v)");
-    pps.entropyCoding=br.flag();field(pps.fields,"entropy_coding_mode_flag",pps.entropyCoding,"u(1)");br.flag();
+    pps.entropyCoding=br.flag();field(pps.fields,"entropy_coding_mode_flag",pps.entropyCoding,"u(1)");pps.bottomFieldPocPresent=br.flag();
     pps.sliceGroups=int(br.ue());field(pps.fields,"num_slice_groups_minus1",pps.sliceGroups,"ue(v)");
     if (pps.sliceGroups > 0) return pps;
     pps.defaultL0=int(br.ue())+1;pps.defaultL1=int(br.ue())+1;field(pps.fields,"num_ref_idx_l0_default_active_minus1",pps.defaultL0-1,"ue(v)");field(pps.fields,"num_ref_idx_l1_default_active_minus1",pps.defaultL1-1,"ue(v)");
-    br.flag();br.readBits(2);pps.initQp=int(br.se());field(pps.fields,"pic_init_qp_minus26",pps.initQp,"se(v)");br.se();br.se();
-    field(pps.fields,"deblocking_filter_control_present_flag",br.flag(),"u(1)");field(pps.fields,"constrained_intra_pred_flag",br.flag(),"u(1)");field(pps.fields,"redundant_pic_cnt_present_flag",br.flag(),"u(1)");
+    pps.weightedPred=br.flag();pps.weightedBipred=int(br.readBits(2));pps.initQp=int(br.se());field(pps.fields,"pic_init_qp_minus26",pps.initQp,"se(v)");br.se();br.se();
+    field(pps.fields,"deblocking_filter_control_present_flag",br.flag(),"u(1)");field(pps.fields,"constrained_intra_pred_flag",br.flag(),"u(1)");pps.redundantPicCountPresent=br.flag();field(pps.fields,"redundant_pic_cnt_present_flag",pps.redundantPicCountPresent,"u(1)");
     return pps;
 }
 
@@ -1242,16 +1242,39 @@ SliceInfo parseAvcSlice(const NalUnit &nal, const QMap<int,ParameterSetInfo> &sp
     const auto pps=ppsMap.value(s.ppsId);const auto sps=spsMap.value(pps.parentId);
     if (pps.id >= 0) s.entropyCoding = pps.entropyCoding;
     if (sps.id >= 0) {
+        if(sps.separateColourPlane)br.readBits(2);
         s.frameNum=int(br.readBits(sps.log2FrameNum));field(s.fields,"frame_num",s.frameNum,QStringLiteral("u(%1)").arg(sps.log2FrameNum));
-        if (!sps.frameOnly) { const bool fieldPic=br.flag();if(fieldPic)br.flag(); }
+        if (!sps.frameOnly) { s.fieldPicture=br.flag();if(s.fieldPicture)br.flag(); }
         if (nal.nalType==5) { const int idr=int(br.ue());field(s.fields,"idr_pic_id",idr,"ue(v)"); }
-        if (sps.pocType==0) { s.poc=int(br.readBits(sps.log2Poc));field(s.fields,"pic_order_cnt_lsb",s.poc,QStringLiteral("u(%1)").arg(sps.log2Poc)); }
+        if (sps.pocType==0) { s.poc=int(br.readBits(sps.log2Poc));s.pocLsb=s.poc;s.pocBits=sps.log2Poc;field(s.fields,"pic_order_cnt_lsb",s.poc,QStringLiteral("u(%1)").arg(sps.log2Poc));if(pps.bottomFieldPocPresent&&!s.fieldPicture)s.deltaPocBottom=int(br.se()); }
+        else return s; // POC type 1/2 need their own derivation, not guessed ordering.
+        if(pps.redundantPicCountPresent)br.ue();
         if (s.type=="B") field(s.fields,"direct_spatial_mv_pred_flag",br.flag(),"u(1)");
         if (s.type=="P"||s.type=="SP"||s.type=="B") {
             s.numRefL0=std::max(1,pps.defaultL0);if(s.type=="B")s.numRefL1=std::max(1,pps.defaultL1);
             const bool overrideRefs=br.flag();field(s.fields,"num_ref_idx_active_override_flag",overrideRefs,"u(1)");
             if (overrideRefs) { s.numRefL0=int(br.ue())+1;field(s.fields,"num_ref_idx_l0_active_minus1",s.numRefL0-1,"ue(v)");if(s.type=="B"){s.numRefL1=int(br.ue())+1;field(s.fields,"num_ref_idx_l1_active_minus1",s.numRefL1-1,"ue(v)");} }
         }
+        // Snapshot just enough of the active header for safe POC reconstruction.
+        // A failure here must not discard the slice information parsed above.
+        try {
+            if(pps.id<0||pps.sliceGroups||s.fieldPicture||sps.separateColourPlane||s.numRefL0>32||s.numRefL1>32)return s;
+            const int lists=s.type=="B"?2:(s.type=="P"||s.type=="SP"?1:0);
+            for(int list=0;list<lists;++list)if(br.flag()){
+                bool ended=false;for(int count=0;count<64;++count){const auto op=br.ue();if(op==3){ended=true;break;}if(op>2)return s;br.ue();}if(!ended)return s;
+            }
+            if((pps.weightedPred&&(s.type=="P"||s.type=="SP"))||(pps.weightedBipred==1&&s.type=="B")){
+                br.ue();if(sps.chroma)br.ue();
+                for(int list=0;list<lists;++list)for(int i=0;i<(list?s.numRefL1:s.numRefL0);++i){if(br.flag()){br.se();br.se();}if(sps.chroma&&br.flag())for(int c=0;c<2;++c){br.se();br.se();}}
+            }
+            if(nal.refIdc){
+                if(nal.nalType==5){s.noOutputPrior=br.flag();br.flag();}
+                else if(br.flag()){
+                    bool ended=false;for(int count=0;count<64;++count){const auto op=br.ue();if(op==0){ended=true;break;}if(op>6)return s;if(op==1||op==3)br.ue();if(op==2)br.ue();if(op==3||op==6)br.ue();if(op==4)br.ue();if(op==5)s.mmco5=true;}if(!ended)return s;
+                }
+            }
+            s.avcOrderHeaderValid=true;
+        }catch(const std::exception &){s.avcOrderHeaderValid=false;}
     }
     // QP lies near the end of the complete slice header. A conservative scan is intentionally avoided here.
     return s;

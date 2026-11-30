@@ -1,4 +1,5 @@
 #include "framepsnr.h"
+#include "qualityorder.h"
 #include <QElapsedTimer>
 #include <QFile>
 #include <QProcess>
@@ -19,6 +20,7 @@ RawVideoFormat psnrNativeFormat(const StreamPtr &s,QString &error){
 }
 
 int psnrDisplayOrdinal(const StreamPtr &s,int target,QString &error){
+    error.clear();
     if(!s||target<0||target>=s->frames.size()){error=QStringLiteral("请选择当前帧");return -1;}
     if(s->codec==Codec::Raw)return target;
     if(s->frames.first().truncatedStart||!s->frames.first().randomAccess){error=QStringLiteral("码流不是从完整随机访问帧开始，无法保证解码输出与参考帧对齐；请使用从完整随机访问点开始的文件");return -1;}
@@ -38,13 +40,11 @@ int psnrDisplayOrdinal(const StreamPtr &s,int target,QString &error){
     }else if(s->codec==Codec::Mpeg4Visual){
         std::stable_sort(order.begin(),order.end(),[&](int a,int b){return s->frames[a].poc<s->frames[b].poc;});
     }else if(s->codec!=Codec::Av1){
-        // POC resets and field pictures need more than a frame-index heuristic.
-        // Conservatively reject elementary streams with reordering until a
-        // decoder-side per-picture identity is available. MP4 uses checked PTS.
-        for(const auto &f:s->frames)if(f.type=="B"||f.structure.contains(QStringLiteral("场"))){error=QStringLiteral("含 B 帧或场编码的 H.264/H.265 裸流暂不进行画质评估；请封装为带 PTS 的 MP4 后评估，避免显示顺序错配");return -1;}
+        order=qualityElementaryOrder(s,error);
+        if(!error.isEmpty())return -1;
     }
     const int ordinal=order.indexOf(target);
-    if(ordinal<0)error=QStringLiteral("当前 AV1 单元不输出显示画面，不能与参考图像逐帧比较");
+    if(ordinal<0)error=QStringLiteral("当前单元没有显示输出，或在当前随机访问起点被抑制，不能进行逐帧画质评估");
     return ordinal;
 }
 

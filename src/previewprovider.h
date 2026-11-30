@@ -9,6 +9,7 @@
 #include <QSet>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <functional>
 
 namespace bitscope {
 
@@ -23,10 +24,13 @@ public:
     void forgetFrame(int frameIndex);
     QString ffmpegPath() const;
     bool isIdle() const;
+    void setFullResolutionMode(std::function<bool()> idleCheck);
+    void cancelRequests();
     void setRawPlane(int plane) { m_rawPlane = plane; }
 
 Q_SIGNALS:
     void thumbnailReady(int frameIndex, const QImage &image);
+    void fullFrameReady(int frameIndex, const QImage &image);
     void rawFrameReady(int frameIndex, const QImage &image, const QByteArray &bytes);
     void decodedUnitsReady(int frameIndex, const QVector<DecodedUnitInfo> &units);
     void decodedUnitsUnavailable(int frameIndex, const QString &reason);
@@ -42,6 +46,8 @@ private Q_SLOTS:
 private:
     friend struct PreviewProviderLogTest;
     friend struct PreviewProviderDiagnosticsTest;
+    friend struct FullResolutionTest;
+    void cacheFullFrame(int index,const QImage &image);
     int nearestStart(int frameIndex) const;
     QByteArray accessUnit(int frameIndex, bool includeParameters) const;
     QByteArray segment(int first, int last) const;
@@ -75,6 +81,12 @@ private:
     bool m_rawActiveFull = false;
     int m_rawFullFrame = -1;
     int m_rawPlane = 0;
+    bool m_fullResolution = false;
+    std::function<bool()> m_idleCheck;
+    QMap<int,QImage> m_fullCache;
+    QList<int> m_fullLru;
+    qint64 m_fullBytes = 0;
+    QTimer m_fullTimeout;
 };
 
 } // namespace bitscope

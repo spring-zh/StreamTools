@@ -164,6 +164,30 @@ struct PreviewProviderDiagnosticsTest {
 };
 
 struct MainWindowStatusTest {
+    static void fullPreviewUi(){
+        MainWindow window;window.m_currentFrame=0;window.m_macroView->setFrame(0);
+        QImage small(320,180,QImage::Format_RGB32),large(1920,1080,QImage::Format_RGB32);small.fill(Qt::blue);large.fill(Qt::green);
+        window.m_previews->thumbnailReady(0,small);require(window.m_macroView->m_image.size()==small.size(),"thumbnail shown immediately");
+        window.m_fullPreviews->fullFrameReady(0,large);require(window.m_macroView->m_image.size()==large.size(),"selected full frame replaces thumbnail");
+        window.m_previews->thumbnailReady(0,small);require(window.m_macroView->m_image.size()==large.size(),"late thumbnail cannot downgrade full image");
+        require(window.m_model->thumbnail(0).size()==small.size(),"list still holds small thumbnail");
+        window.m_fullPreviews->fullFrameReady(1,small);require(window.m_macroView->m_image.size()==large.size(),"stale frame cannot replace current image");
+        window.m_fullPreviews->previewFailed(0,QStringLiteral("test detail"));require(window.m_macroView->m_image.size()==large.size()&&window.m_previewQuality->toolTip()=="test detail","full failure preserves existing image with reason");
+        window.m_macroView->setFrame(1);window.m_previews->thumbnailReady(1,small);require(window.m_macroView->m_image.size()==small.size(),"new selection resets quality guard");
+        const QString media=qEnvironmentVariable("BITSCOPE_FULL_UI_MEDIA");
+        if(!media.isEmpty()){
+            window.resize(1280,850);window.show();window.openFile(media);
+            QElapsedTimer timer;timer.start();
+            while(!window.m_macroView->m_fullResolution&&timer.elapsed()<20000){QApplication::processEvents();QThread::msleep(1);}
+            require(window.m_macroView->m_fullResolution,"actual window upgrades selected frame to native resolution");
+            require(window.m_model->thumbnail(window.m_currentFrame).width()==320,"actual list remains thumbnail-sized");
+            QApplication::processEvents();
+            const auto path=qEnvironmentVariable("BITSCOPE_FULL_UI_SCREENSHOT");if(!path.isEmpty())require(window.grab().save(path),"full resolution window screenshot");
+            window.m_tabs->setCurrentWidget(window.m_summary);window.m_tabs->setCurrentIndex(0);
+            require(window.m_macroView->m_fullResolution,"tab return restores full cached image");
+            window.close();
+        }
+    }
     static void qualityUi(){
         QTemporaryDir dir;QFile file(dir.filePath("quality.i420"));QByteArray bytes;
         for(int y=0;y<32;++y)for(int x=0;x<32;++x)bytes.append(char((x*37+y*71+x*y*13)%256));
@@ -182,6 +206,19 @@ struct MainWindowStatusTest {
         if(!qEnvironmentVariableIsEmpty("BITSCOPE_QUALITY_SCREENSHOT"))window.grab().save(qEnvironmentVariable("BITSCOPE_QUALITY_SCREENSHOT"));
         tabs->setCurrentIndex(0);tabs->setCurrentIndex(1);require(result->text().contains("96.81"),"return to quality tab retains cached result");
         window.close();
+    }
+    static void qualityRawUi(){
+        const auto media=qEnvironmentVariable("BITSCOPE_QUALITY_UI_MEDIA");if(media.isEmpty())return;
+        MainWindow window;window.resize(1400,900);window.show();window.openFile(media);
+        QElapsedTimer timer;timer.start();while(!window.m_stream&&timer.elapsed()<15000){QApplication::processEvents();QThread::msleep(1);}
+        require(window.m_stream&&!window.m_stream->containerFile&&window.m_stream->frames.size()>2,"raw quality UI media loaded");
+        window.selectFrame(2);auto *tabs=window.findChild<QTabWidget *>("qualityAssessmentTabs");window.m_tabs->setCurrentWidget(tabs);tabs->setCurrentIndex(1);QApplication::processEvents();
+        require(window.m_stream->frames[2].type=="B","raw quality UI selects a real B frame");
+        auto *label=window.m_piqe->findChild<QLabel *>("piqeResult");window.m_piqe->findChild<QPushButton *>("piqeCompute")->click();timer.restart();
+        while(!label->text().contains(QStringLiteral("已缓存"))&&!label->text().contains(QStringLiteral("评估未完成"))&&timer.elapsed()<20000){QApplication::processEvents();QThread::msleep(1);}
+        if(!label->text().contains(QStringLiteral("已缓存")))qWarning().noquote()<<label->text();
+        require(label->text().contains(QStringLiteral("已缓存")),"raw B PIQE UI computes instead of rejecting");
+        QApplication::processEvents();const auto path=qEnvironmentVariable("BITSCOPE_QUALITY_UI_SCREENSHOT");if(!path.isEmpty())require(window.grab().save(path),"raw B quality screenshot");window.close();
     }
     static void rawImport() {
         QTemporaryDir dir;QFile file(dir.filePath("test.i420"));
@@ -513,6 +550,8 @@ int main(int argc, char **argv)
     testPiqe();
     bitscope::MainWindowStatusTest::rawImport();
     bitscope::MainWindowStatusTest::qualityUi();
+    bitscope::MainWindowStatusTest::qualityRawUi();
+    bitscope::MainWindowStatusTest::fullPreviewUi();
     bitscope::PreviewProviderDiagnosticsTest::run();
     bitscope::MainWindowStatusTest::run();
     bitscope::MainWindowStatusTest::hoverDetails();

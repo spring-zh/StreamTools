@@ -86,6 +86,7 @@ void MacroblockView::setStream(StreamPtr stream)
     m_stream = std::move(stream);
     m_rawBytes.clear();
     m_frameIndex = -1;
+    m_fullResolution = false;
     m_image = {};
     m_error.clear();
     m_hoverCu = -1;
@@ -97,6 +98,7 @@ void MacroblockView::setFrame(int frameIndex)
     if (m_frameIndex == frameIndex)
         return;
     m_frameIndex = frameIndex;
+    m_fullResolution = false;
     m_rawBytes.clear();
     hideBubble();
     m_image = {};
@@ -112,10 +114,11 @@ void MacroblockView::setRawFrameData(int frameIndex, const QByteArray &bytes)
     m_rawBytes=bytes;showBubble();
 }
 
-void MacroblockView::setFrameImage(int frameIndex, const QImage &image)
+void MacroblockView::setFrameImage(int frameIndex, const QImage &image, bool fullResolution)
 {
-    if (frameIndex != m_frameIndex)
+    if (frameIndex != m_frameIndex || (m_fullResolution&&!fullResolution))
         return;
+    m_fullResolution = fullResolution;
     m_image = image;
     m_error.clear();
     update();
@@ -123,7 +126,7 @@ void MacroblockView::setFrameImage(int frameIndex, const QImage &image)
 
 void MacroblockView::setFrameError(int frameIndex, const QString &error)
 {
-    if (frameIndex != m_frameIndex)
+    if (frameIndex != m_frameIndex || m_fullResolution)
         return;
     m_image = {};
     m_error = error;

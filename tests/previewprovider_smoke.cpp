@@ -36,6 +36,8 @@ int main(int argc, char **argv)
     }
 
     PreviewProvider provider;
+    const bool full=qEnvironmentVariableIsSet("BITSCOPE_FULL_PREVIEW");
+    if(full){provider.setFullResolutionMode([]{return true;});QObject::connect(&provider,&PreviewProvider::fullFrameReady,&provider,&PreviewProvider::thumbnailReady);}
     provider.setStream(stream);
     QTemporaryDir referenceDir;
     QVector<int> displayOrder;
@@ -63,10 +65,11 @@ int main(int argc, char **argv)
         QProcess reference;
         reference.start(provider.ffmpegPath(), {"-hide_banner", "-nostats", "-loglevel", "error",
             "-threads", "1", "-i", QString::fromLocal8Bit(argv[1]), "-an",
-            "-vf", QStringLiteral("select=%1,scale=320:-2").arg(select.join('+')),
-            "-fps_mode", "passthrough", "-q:v", "5",
+            "-vf", (full?QStringLiteral("select=%1"):QStringLiteral("select=%1,scale=320:-2")).arg(select.join('+')),
+            "-fps_mode", "passthrough", "-q:v", "5", "-c:v", full?"ppm":"mjpeg",
+            "-pix_fmt",full?"rgb24":"yuvj420p",
             "-start_number", "0", "-frames:v", QString::number(displayOrder.size()),
-            "-y", QDir(referenceDir.path()).filePath("%05d.jpg")});
+            "-y", QDir(referenceDir.path()).filePath(full?"%05d.ppm":"%05d.jpg")});
         if (!reference.waitForFinished(60000) || reference.exitStatus() != QProcess::NormalExit
             || reference.exitCode() != 0) {
             qCritical() << "reference decode failed" << reference.readAllStandardError();
@@ -76,8 +79,8 @@ int main(int argc, char **argv)
     QSet<int> pending;
     for (int frame = firstFrame; frame <= lastFrame; ++frame)
         pending.insert(frame);
-    const bool requireMacroblocks = stream->codec == Codec::Avc
-        || stream->codec == Codec::Mpeg4Visual;
+    const bool requireMacroblocks = !full&&(stream->codec == Codec::Avc
+        || stream->codec == Codec::Mpeg4Visual);
     QSet<int> pendingUnits = requireMacroblocks ? pending : QSet<int>{};
     int exitCode = 5;
     bool failed = false;
@@ -129,7 +132,7 @@ int main(int argc, char **argv)
             return;
         qInfo() << "preview frame" << frameIndex << "PTS"
                 << stream->frames.at(frameIndex).pts << "size" << image.size();
-        if (image.isNull()) {
+        if (image.isNull()||(full&&image.size()!=QSize(stream->width,stream->height))) {
             failed = true;
             exitCode = 6;
             application.quit();
@@ -138,7 +141,7 @@ int main(int argc, char **argv)
         if (!displayOrder.isEmpty()) {
             const int position = displayOrder.indexOf(frameIndex);
             const QImage expected(QDir(referenceDir.path()).filePath(
-                QStringLiteral("%1.jpg").arg(position, 5, 10, QLatin1Char('0'))));
+                (full?QStringLiteral("%1.ppm"):QStringLiteral("%1.jpg")).arg(position, 5, 10, QLatin1Char('0'))));
             if (expected.isNull() || image.convertToFormat(QImage::Format_RGB32)
                 != expected.convertToFormat(QImage::Format_RGB32)) {
                 qCritical() << "preview does not match reference frame" << frameIndex;

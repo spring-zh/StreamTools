@@ -167,8 +167,22 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     applyTheme();
     configurePlatformWindow(this);
     m_previews = new PreviewProvider(this);
-    m_psnr->setPreviewIdleCheck([this]{return m_previews->isIdle()&&!m_piqe->isBusy();});
-    m_piqe->setPreviewIdleCheck([this]{return m_previews->isIdle()&&!m_psnr->isBusy();});
+    m_fullPreviews = new PreviewProvider(this);
+    m_fullPreviews->setFullResolutionMode([this]{return m_previews->isIdle()&&!m_psnr->isBusy()&&!m_piqe->isBusy();});
+    m_psnr->setPreviewIdleCheck([this]{return m_previews->isIdle()&&m_fullPreviews->isIdle()&&!m_piqe->isBusy();});
+    m_piqe->setPreviewIdleCheck([this]{return m_previews->isIdle()&&m_fullPreviews->isIdle()&&!m_psnr->isBusy();});
+    connect(m_fullPreviews,&PreviewProvider::fullFrameReady,this,[this](int frame,const QImage &image){
+        if(frame!=m_currentFrame)return;
+        m_macroView->setFrameImage(frame,image,true);
+        m_previewQuality->setText(QStringLiteral("原分辨率 · %1 × %2 · 8-bit RGB 显示").arg(image.width()).arg(image.height()));
+        m_previewQuality->setToolTip(QStringLiteral("从解码像素转换为 RGB，无缩放、无 JPEG 压缩；不是编码前原图，不进行 HDR 色调映射。"));
+    });
+    connect(m_fullPreviews,&PreviewProvider::previewFailed,this,[this](int frame,const QString &error){
+        if(frame!=m_currentFrame)return;
+        m_previewQuality->setText(QStringLiteral("原分辨率加载失败 · 保留现有预览（悬停查看原因）"));m_previewQuality->setToolTip(error);
+        setActivityStatus(QStringLiteral("F%1 原分辨率预览失败：%2").arg(frame).arg(error.section('\n',0,0)));
+    });
+    connect(m_tabs,&QTabWidget::currentChanged,this,[this]{requestFullPreview();});
     m_hevcCuProvider = new HevcCuProvider(this);
     m_av1BlockProvider = new Av1BlockProvider(this);
     m_motionProvider = new AvcMotionProvider(this);
@@ -204,8 +218,9 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 
     connect(&m_watcher, &QFutureWatcher<StreamPtr>::finished, this, &MainWindow::parseFinished);
     connect(m_previews, &PreviewProvider::rawFrameReady, this, [this](int frame,const QImage &image,const QByteArray &bytes){
-        m_macroView->setFrameImage(frame,image);
+        m_macroView->setFrameImage(frame,image,true);
         m_macroView->setRawFrameData(frame,bytes);
+        if(frame==m_currentFrame)m_previewQuality->setText(QStringLiteral("原分辨率 · %1 × %2 · 8-bit 显示").arg(image.width()).arg(image.height()));
     });
     connect(m_previews, &PreviewProvider::thumbnailReady, this, [this](int frame, const QImage &image) {
         m_model->setThumbnail(frame, image);
@@ -317,6 +332,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 }
 
 MainWindow::~MainWindow() {
+    disconnect(m_fullPreviews,nullptr,this,nullptr);
+    m_fullPreviews->setStream({});
     m_piqe->setStream({});
     m_psnr->setStream({});
     disconnect(m_motionProvider, nullptr, this, nullptr);
@@ -580,6 +597,9 @@ void MainWindow::buildUi() {
     overlayTools->addWidget(previewZoomIn);
     overlayTools->addWidget(previewZoomFit);
     pictureLayout->addLayout(overlayTools);
+    m_previewQuality=new QLabel(QStringLiteral("选择帧后先显示缩略图，再按需加载原分辨率"),picturePage);
+    m_previewQuality->setObjectName("previewQuality");
+    pictureLayout->addWidget(m_previewQuality);
     m_macroView = new MacroblockView(picturePage);
     pictureLayout->addWidget(m_macroView, 1);
     const QString previewHint = QStringLiteral("滚轮缩放 · 放大后拖拽平移 · 悬停查看宏块 / CU / Coding Block 详情");
@@ -854,6 +874,7 @@ void MainWindow::openFile(const QString &path) {
     m_fileTree->clear();
     m_previews->setStream({});
     m_psnr->setStream({});
+    m_fullPreviews->setStream({});
     m_piqe->setStream({});
     m_hevcCuProvider->setStream({});
     m_av1BlockProvider->setStream({});
@@ -879,6 +900,7 @@ void MainWindow::parseFinished() {
     m_model->setStream(m_stream);
     m_previews->setStream(m_stream);
     m_psnr->setStream(m_stream);
+    m_fullPreviews->setStream(m_stream);
     m_piqe->setStream(m_stream);
     m_hevcCuProvider->setStream(m_stream);
     m_av1BlockProvider->setStream(m_stream);
@@ -1050,6 +1072,7 @@ void MainWindow::showFileBox(QTreeWidgetItem *item)
     m_psnr->setFrame(-1);
     m_piqe->setFrame(-1);
     const qint64 offset = item->data(0, Qt::UserRole).toLongLong();
+    m_fullPreviews->cancelRequests();
     const qint64 size = item->data(0, Qt::UserRole + 1).toLongLong();
     const Mp4BoxInfo *selected = nullptr;
     std::function<void(const QVector<Mp4BoxInfo> &)> findBox;
@@ -1129,6 +1152,14 @@ void MainWindow::selectFrame(int frameIndex) {
     }
 }
 
+void MainWindow::requestFullPreview(){
+    if(!m_fullPreviews)return;
+    if(m_stream&&m_stream->codec==Codec::Raw){m_previewQuality->setText(QStringLiteral("原始图像 · 按需加载原分辨率"));m_previewQuality->setToolTip({});}
+    if(!m_stream||m_currentFrame<0||m_tabs->currentIndex()!=0||m_stream->codec==Codec::Raw){m_fullPreviews->cancelRequests();return;}
+    m_previewQuality->setText(QStringLiteral("快速预览 · 等待加载原分辨率…"));m_previewQuality->setToolTip({});
+    m_fullPreviews->requestFrame(m_currentFrame);
+}
+
 void MainWindow::showFrame(int frameIndex) {
     if (!m_stream || frameIndex < 0 || frameIndex >= m_stream->frames.size()) return;
     const FrameInfo &frame = m_stream->frames.at(frameIndex);
@@ -1144,6 +1175,7 @@ void MainWindow::showFrame(int frameIndex) {
         m_previews->requestFrame(frameIndex);
     }
     else requestCurrentBlockData(frameIndex);
+    requestFullPreview();
     if (!cached.isNull() && m_previews->isIdle()) requestVisibleBlockData();
     m_timeline->setSelectedFrame(frameIndex);
     if(m_stream->codec==Codec::Raw){
@@ -1297,6 +1329,7 @@ void MainWindow::showNal(int nalIndex) {
         refreshStatus();
         m_cuTree->clear();
     }
+    requestFullPreview();
     m_slices->clear();
     if (nal.hasSlice) {
         const SliceInfo &slice = nal.slice;
@@ -1916,6 +1949,8 @@ void MainWindow::updateMetrics() {
 }
 
 void MainWindow::clearDetails(const QString &message) {
+    if(m_fullPreviews)m_fullPreviews->cancelRequests();
+    m_previewQuality->setText(QStringLiteral("选择帧后先显示缩略图，再按需加载原分辨率"));m_previewQuality->setToolTip({});
     m_psnr->setFrame(-1);
     m_piqe->setFrame(-1);
     m_currentFrame = -1;

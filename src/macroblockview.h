@@ -18,7 +18,7 @@ public:
     explicit MacroblockView(QWidget *parent = nullptr);
     void setStream(StreamPtr stream);
     void setFrame(int frameIndex);
-    void setFrameImage(int frameIndex, const QImage &image);
+    void setFrameImage(int frameIndex, const QImage &image, bool fullResolution=false);
     void setRawFrameData(int frameIndex, const QByteArray &bytes);
     void setFrameError(int frameIndex, const QString &error);
     void setGridVisible(bool visible);
@@ -64,6 +64,7 @@ private:
     StreamPtr m_stream;
     int m_frameIndex = -1;
     QImage m_image;
+    bool m_fullResolution = false;
     QByteArray m_rawBytes;
     QString m_error;
     bool m_showGrid = true;
