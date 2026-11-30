@@ -3,6 +3,7 @@
 #include "bitstreamtypes.h"
 
 #include <QWidget>
+#include <QPainterPath>
 
 class QMouseEvent;
 class QResizeEvent;
@@ -46,12 +47,20 @@ protected:
     void resizeEvent(QResizeEvent *event) override;
     void leaveEvent(QEvent *event) override;
     void hideEvent(QHideEvent *event) override;
+    void showEvent(QShowEvent *event) override;
 
 private:
     friend struct MainWindowStatusTest;
     void hideBubble();
     void showBubble();
     QString blockDetails(int address);
+    QVector<IntraPredictionInfo> hoveredIntraBlocks() const;
+    QString intraDetails(const QVector<IntraPredictionInfo> &blocks) const;
+    void paintIntraOverlay(QPainter &painter, const QRectF &picture) const;
+    void requestPredictionGrid();
+    void rebuildPredictionGrid();
+    void paintPredictionGrid(QPainter &painter, const QRectF &picture) const;
+    QMap<int, QPainterPath> m_avcIntraGrid, m_avcInterGrid;
     QRectF basePictureRect() const;
     QRectF pictureRect() const;
     QRectF sourceRect(int x, int y, int width, int height,
@@ -60,7 +69,7 @@ private:
                     const QRectF &picture) const;
     void setZoomAt(double zoom, const QPointF &anchor);
     void clampPan();
-    QColor regionColor(const QString &type) const;
+    QColor regionColor(const QString &type, int sliceIndex = -1) const;
     StreamPtr m_stream;
     int m_frameIndex = -1;
     QImage m_image;

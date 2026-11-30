@@ -28,7 +28,7 @@ public:
 
     quint32 ue() {
         int zeros = 0;
-        while (bitsLeft() > 0 && readBits(1) == 0) {
+        while (readBits(1) == 0) {
             if (++zeros > 31)
                 throw std::runtime_error("invalid Exp-Golomb code");
         }

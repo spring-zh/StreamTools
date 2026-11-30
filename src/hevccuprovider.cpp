@@ -327,6 +327,8 @@ HevcCuParseResult HevcCuProvider::parseOutput(QString *error) const
         QDir(m_activeDirectory).filePath(QStringLiteral("decoder_bit_scu.txt")));
     const QVector<AnalyzerRecord> motionRecords = readRecords(
         QDir(m_activeDirectory).filePath(QStringLiteral("decoder_mv.txt")));
+    const QVector<AnalyzerRecord> intraRecords = readRecords(
+        QDir(m_activeDirectory).filePath(QStringLiteral("decoder_intra.txt")));
     if (treeRecords.isEmpty()) {
         if (error)
             *error = QStringLiteral("参考解码器没有输出 decoder_cupu.txt");
@@ -361,6 +363,12 @@ HevcCuParseResult HevcCuProvider::parseOutput(QString *error) const
         int leafPosition = 0;
         int predictionPosition = 0;
         int motionPosition = 0;
+        int intraPosition = 0;
+        const bool matchedIntra=intraRecords.size()==treeRecords.size()&&recordIndex<intraRecords.size()
+            &&intraRecords[recordIndex].valid&&intraRecords[recordIndex].poc==tree.poc
+            &&intraRecords[recordIndex].ctuAddress==tree.ctuAddress;
+        const QVector<int> intra=matchedIntra?intraRecords[recordIndex].values:QVector<int>();
+        bool intraValid=matchedIntra;
         const bool matchedMotion = motionRecords.size() == treeRecords.size() && recordIndex < motionRecords.size()
             && motionRecords.at(recordIndex).valid
             && motionRecords.at(recordIndex).poc == tree.poc
@@ -389,6 +397,17 @@ HevcCuParseResult HevcCuProvider::parseOutput(QString *error) const
             const int puCount = predictionUnitCount(mode);
             const QString prediction = predictionName(
                 predictions, predictionPosition, puCount);
+            QVector<IntraPredictionInfo> intraBlocks;
+            for(int pu=0;pu<puCount&&intraValid;++pu){
+                if(intraPosition+2>intra.size()){intraValid=false;break;}
+                const int luma=intra[intraPosition++],chroma=intra[intraPosition++];
+                if(predictionPosition+pu>=predictions.size()){intraValid=false;break;}
+                if(predictions[predictionPosition+pu]!=2)continue; // Inter entries are unspecified.
+                if((luma<0||luma>34)&&luma!=-2){intraValid=false;break;}
+                if((chroma<0||chroma>34)&&chroma!=36&&chroma!=-1&&chroma!=-2){intraValid=false;break;}
+                const QRect area=predictionUnitRect(x,y,size,mode,pu);
+                intraBlocks.append({area.x(),area.y(),area.width(),area.height(),luma,chroma});
+            }
             predictionPosition += puCount;
             ++leafPosition;
 
@@ -429,12 +448,20 @@ HevcCuParseResult HevcCuProvider::parseOutput(QString *error) const
             unit.qp = qp;
             unit.approximateBytes = approximateBytes;
             unit.motionVectors = vectors;
+            unit.intraPredictions=std::move(intraBlocks);
             result.frames[frameGroup].push_back(std::move(unit));
         };
         parseNode(rootX, rootY, ctuSize, 0);
         motionValid &= tree.valid && motionPosition == motion.size() && treePosition == tree.values.size();
+        intraValid &= tree.valid&&intraPosition==intra.size()&&treePosition==tree.values.size()
+            &&recordIndex<predictionRecords.size()&&predictionRecords[recordIndex].valid
+            &&predictionRecords[recordIndex].poc==tree.poc&&predictionRecords[recordIndex].ctuAddress==tree.ctuAddress
+            &&predictionPosition==predictions.size();
         for (int i = firstUnit; i < result.frames[frameGroup].size(); ++i) {
             auto &unit = result.frames[frameGroup][i];
+            unit.intraPredictionsReady=intraValid;
+            if(!intraValid){unit.intraPredictions.clear();unit.intraPredictionsError=matchedIntra
+                ?QStringLiteral("帧内模式 / PU 记录不完整，拒绝绑定"):QStringLiteral("未找到匹配 POC / CTU 的 decoder_intra.txt");}
             unit.motionVectorsReady = motionValid;
             if (!motionValid) {
                 unit.motionVectors.clear();

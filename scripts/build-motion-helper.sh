@@ -23,6 +23,7 @@ fi
 mkdir "$motion_work/source" "$motion_work/build"
 tar -xf "$motion_work/ffmpeg.tar.xz" --strip-components=1 -C "$motion_work/source"
 patch -d "$motion_work/source" -p1 < "$motion_root/third_party/ffmpeg-motion/mpeg4-b-mvs.patch"
+patch -d "$motion_work/source" -p1 < "$motion_root/third_party/ffmpeg-motion/h264-intra-modes.patch"
 motion_cxx="${CXX:-c++}"
 motion_link=()
 motion_suffix=''
@@ -50,6 +51,7 @@ eval "motion_flags=($(pkg-config --static --cflags --libs libavcodec libavutil))
 mkdir "$motion_work/licenses"
 cp "$motion_work/source/COPYING.LGPLv2.1" "$motion_work/licenses/"
 cp "$motion_root/third_party/ffmpeg-motion/mpeg4-b-mvs.patch" "$motion_work/licenses/"
+cp "$motion_root/third_party/ffmpeg-motion/h264-intra-modes.patch" "$motion_work/licenses/"
 cp "$motion_root/scripts/avc-motion-helper/main.cpp" "$motion_work/licenses/bitscope-motion-main.cpp"
 cp "$motion_root/scripts/build-motion-helper.sh" "$motion_work/licenses/"
 echo "Patched motion helper: $motion_work/bitscope-avc-motion$motion_suffix"

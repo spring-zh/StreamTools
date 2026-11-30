@@ -64,8 +64,10 @@ AvcMotionProvider::AvcMotionProvider(QObject *parent) : QObject(parent)
                     Q_EMIT unavailable(active, m_error.isEmpty() ? QStringLiteral("运动矢量提取失败：%1").arg(diagnostic) : m_error);
                 else {
                     QString error;
-                    const auto vectors = parseOutput(m_output, active, error);
-                    if (error.isEmpty()) Q_EMIT ready(active, vectors);
+                    QVector<IntraPredictionInfo> intra;
+                    QString intraError;
+                    const auto vectors = parseOutput(m_output, active, error, &intra, &intraError);
+                    if (error.isEmpty()) { Q_EMIT intraReady(active,intra,intraError); Q_EMIT ready(active, vectors); }
                     else Q_EMIT unavailable(active, error);
                 }
             }
@@ -177,9 +179,12 @@ void AvcMotionProvider::start()
     }));
 }
 
-QVector<MotionVectorInfo> AvcMotionProvider::parseOutput(const QByteArray &output, int frame, QString &error)
+QVector<MotionVectorInfo> AvcMotionProvider::parseOutput(const QByteArray &output, int frame, QString &error,
+    QVector<IntraPredictionInfo> *intra, QString *intraError)
 {
     error.clear();
+    if(intra)intra->clear();
+    if(intraError)*intraError=QStringLiteral("辅助程序未导出帧内模式，请更新 bitscope-avc-motion");
     std::istringstream input(std::string(output.constData(), size_t(output.size())));
     std::string magic;
     int identity = -1, width = 0, height = 0, count = -1;
@@ -202,7 +207,31 @@ QVector<MotionVectorInfo> AvcMotionProvider::parseOutput(const QByteArray &outpu
         result.append(v);
     }
     std::string trailing;
-    if (input >> trailing) { error = QStringLiteral("运动矢量输出包含意外尾部数据"); return {}; }
+    if (input >> trailing) {
+        int intraCount=-1;
+        if(trailing!="BSINTRA1"||!(input>>intraCount)||intraCount<0||intraCount>1000000){error=QStringLiteral("帧内预测输出头不合法");return {};}
+        QVector<IntraPredictionInfo> blocks;blocks.reserve(intraCount);
+        QSet<quint64> cells;
+        for(int i=0;i<intraCount;++i){
+            IntraPredictionInfo b;
+            if(!(input>>b.x>>b.y>>b.width>>b.height>>b.mode>>b.chromaMode)
+                ||b.x<0||b.y<0||b.x>=width||b.y>=height||b.x%4||b.y%4
+                ||(b.width!=4&&b.width!=8&&b.width!=16)||b.height!=b.width
+                ||b.x%b.width||b.y%b.height||b.x+b.width>width||b.y+b.height>height
+                ||b.mode < -2||b.mode==-1||b.mode>(b.width==16?3:8)||b.chromaMode < -2||b.chromaMode>3){
+                error=QStringLiteral("帧内预测子块记录不合法");return {};
+            }
+            for(int y=b.y;y<b.y+b.height;y+=4)for(int x=b.x;x<b.x+b.width;x+=4){
+                quint64 key=(quint64(y)<<32)|quint32(x);
+                if(cells.contains(key)){error=QStringLiteral("帧内预测子块重叠，拒绝绑定");return {};}
+                cells.insert(key);
+            }
+            blocks.append(b);
+        }
+        if(input>>trailing){error=QStringLiteral("帧内预测输出包含意外尾部数据");return {};}
+        if(intra)*intra=std::move(blocks);
+        if(intraError)intraError->clear();
+    }
     return result;
 }
 }

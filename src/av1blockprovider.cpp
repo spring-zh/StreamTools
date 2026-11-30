@@ -386,6 +386,9 @@ Av1BlockParseResult Av1BlockProvider::parseOutput(const QByteArray &data,
         const Grid blockSizes = decodeGrid(object.value(QStringLiteral("blockSize")), 1, miColumns);
         const Grid modes = decodeGrid(object.value(QStringLiteral("mode")), 1, miColumns);
         const Grid uvModes = decodeGrid(object.value(QStringLiteral("uv_mode")), 1, miColumns);
+        const Grid angles = decodeGrid(object.value(QStringLiteral("angle_delta")), 2, miColumns);
+        const Grid filterIntra = decodeGrid(object.value(QStringLiteral("filter_intra")), 1, miColumns);
+        const Grid palettes = decodeGrid(object.value(QStringLiteral("palette_size")), 1, miColumns);
         const Grid transformSizes = decodeGrid(object.value(QStringLiteral("transformSize")), 1, miColumns);
         const Grid transformTypes = decodeGrid(object.value(QStringLiteral("transformType")), 1, miColumns);
         const Grid qIndices = decodeGrid(object.value(QStringLiteral("delta_q")), 1, miColumns);
@@ -433,6 +436,10 @@ Av1BlockParseResult Av1BlockProvider::parseOutput(const QByteArray &data,
                     gridValue(modes, row, column), QStringLiteral("UNKNOWN")));
                 block.uvPredictionMode = cleanEnumName(uvModeNames.value(
                     gridValue(uvModes, row, column), QStringLiteral("UNKNOWN")));
+                const Cell angle=gridCell(angles,row,column);
+                if(angle.size()==2&&angle[0]>=-3&&angle[0]<=3&&angle[1]>=-3&&angle[1]<=3){block.intraAngleDelta=angle[0];block.uvIntraAngleDelta=angle[1];}
+                block.filterIntraMode=gridValue(filterIntra,row,column,-2);
+                block.paletteSize=gridValue(palettes,row,column,-1);
                 block.transformSize = transformSizeNames.value(
                     gridValue(transformSizes, row, column), QStringLiteral("—"));
                 block.transformSize.remove(QStringLiteral("TX_"));

@@ -54,6 +54,7 @@ Write-Host '[Dependencies 2/3] Building libaom inspection...'
 $aom = Join-Path $work 'aom'
 Get-PinnedSource $aom 'https://aomedia.googlesource.com/aom' $aomCommit
 Invoke-Native git @('-C', $aom, 'apply', "$root/third_party/aom-inspection/inspect-output-start.patch")
+Invoke-Native git @('-C', $aom, 'apply', "$root/third_party/aom-inspection/intra-details.patch")
 Invoke-Native git @('-C', $aom, 'apply', '--check', "$root/third_party/aom-inspection/nasm-help-compat.patch")
 Invoke-Native git @('-C', $aom, 'apply', "$root/third_party/aom-inspection/nasm-help-compat.patch")
 Invoke-Native cmake @("-DAOM_ROOT=$aom", "-DCMAKE_ASM_NASM_COMPILER=$nasmExe",
@@ -92,6 +93,8 @@ $manifest = Join-Path $work 'dependencies.json'
    av1_patch_sha256 = (Get-FileHash "$root/third_party/aom-inspection/inspect-output-start.patch").Hash
    nasm_compat_patch_sha256 = (Get-FileHash "$root/third_party/aom-inspection/nasm-help-compat.patch").Hash
    motion_patch_sha256 = (Get-FileHash "$root/third_party/ffmpeg-motion/mpeg4-b-mvs.patch").Hash
+   intra_patch_sha256 = (Get-FileHash "$root/third_party/ffmpeg-motion/h264-intra-modes.patch").Hash
+   av1_intra_patch_sha256 = (Get-FileHash "$root/third_party/aom-inspection/intra-details.patch").Hash
 } | ConvertTo-Json | Set-Content -Encoding utf8 $manifest
 # Native build output goes to the host, leaving exactly one object in the pipeline.
 [pscustomobject]@{ FFmpeg = $ffmpegExe; HevcAnalyzer = $hevcExe; Av1Inspect = $av1Exe;

@@ -58,6 +58,9 @@ struct SliceInfo {
     bool avcOrderHeaderValid = false;
     bool mmco5 = false;
     bool noOutputPrior = false;
+    bool referenceMarkingParsed = false;
+    QString referenceMarkingStatus;
+    QVector<SyntaxField> referenceMarkingFields;
     int deltaPocBottom = 0;
     bool dependentSlice = false;
     int qpDelta = 0;
@@ -120,6 +123,12 @@ struct MotionVectorInfo {
     double dy() const { return double(motionY) / scale; }
 };
 
+struct IntraPredictionInfo {
+    int x = 0, y = 0, width = 0, height = 0;
+    int mode = -1; // Codec syntax numbering; -2 = PCM, -1 = unavailable.
+    int chromaMode = -1; // HEVC 36 = derived from luma (raw syntax value).
+};
+
 struct HevcCodingUnitInfo {
     int ctuAddress = -1;
     int x = 0;
@@ -136,6 +145,9 @@ struct HevcCodingUnitInfo {
     QVector<MotionVectorInfo> motionVectors;
     bool motionVectorsReady = false;
     QString motionVectorsError;
+    QVector<IntraPredictionInfo> intraPredictions;
+    bool intraPredictionsReady = false;
+    QString intraPredictionsError;
 };
 
 struct Av1CodingBlockInfo {
@@ -150,6 +162,8 @@ struct Av1CodingBlockInfo {
     QString blockSize;
     QString predictionMode;
     QString uvPredictionMode;
+    int intraAngleDelta = 99, uvIntraAngleDelta = 99; // 99 = not exported; valid -3..3.
+    int filterIntraMode = -2, paletteSize = -1; // -2/-1 = unavailable.
     QString transformSize;
     QString transformType;
     int qIndex = -1;
@@ -195,6 +209,9 @@ struct FrameInfo {
     QString decodedUnitsError;
     QVector<MotionVectorInfo> motionVectors;
     QMap<int, QVector<int>> motionByMacroblock;
+    QVector<IntraPredictionInfo> intraPredictions;
+    QMap<int, QVector<int>> intraByMacroblock;
+    QString intraPredictionsError;
     bool motionVectorsReady = false;
     QString motionVectorsError;
     QVector<HevcCodingUnitInfo> hevcCodingUnits;
@@ -216,6 +233,7 @@ struct ParameterSetInfo {
     int bitDepth = 8;
     int log2FrameNum = 4;
     int pocType = 0;
+    bool deltaPicOrderAlwaysZero = false;
     int log2Poc = 4;
     int maxReferences = 1;
     bool frameOnly = true;

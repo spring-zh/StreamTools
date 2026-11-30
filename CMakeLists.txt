@@ -204,7 +204,7 @@ if(BITSCOPE_BUILD_TESTS)
     list(FILTER _bitscope_ui_sources EXCLUDE REGEX "(^|/)main\\.cpp$")
     list(FILTER _bitscope_ui_sources EXCLUDE REGEX "platformwindow_(mac|win)\\.(mm|cpp)$")
     qt_add_executable(BitScopePreviewDiagnosticsTest
-        tests/previewdiagnostics_test.cpp tests/rawvideo_test.cpp tests/framepsnr_test.cpp tests/piqe_test.cpp ${_bitscope_ui_sources})
+        tests/previewdiagnostics_test.cpp tests/rawvideo_test.cpp tests/framepsnr_test.cpp tests/piqe_test.cpp tests/avcmmco_test.cpp tests/intraprediction_test.cpp ${_bitscope_ui_sources})
     target_include_directories(BitScopePreviewDiagnosticsTest PRIVATE src)
     target_link_libraries(BitScopePreviewDiagnosticsTest PRIVATE Qt6::Widgets Qt6::Concurrent)
     target_compile_definitions(BitScopePreviewDiagnosticsTest PRIVATE QT_NO_KEYWORDS)

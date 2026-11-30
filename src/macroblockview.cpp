@@ -1,6 +1,7 @@
 #include "macroblockview.h"
 #include "rawvideo.h"
 #include "avclearning.h"
+#include "intraprediction.h"
 
 #include <QApplication>
 #include <QHideEvent>
@@ -10,6 +11,8 @@
 #include <QResizeEvent>
 #include <QWheelEvent>
 #include <QScreen>
+#include <QShowEvent>
+#include <QSet>
 
 #include <algorithm>
 #include <cmath>
@@ -90,6 +93,7 @@ void MacroblockView::setStream(StreamPtr stream)
     m_image = {};
     m_error.clear();
     m_hoverCu = -1;
+    m_avcIntraGrid.clear();m_avcInterGrid.clear();
     resetView();
 }
 
@@ -105,6 +109,7 @@ void MacroblockView::setFrame(int frameIndex)
     m_error.clear();
     m_hover = {-1, -1};
     m_hoverCu = -1;
+    rebuildPredictionGrid();
     update();
 }
 
@@ -121,6 +126,7 @@ void MacroblockView::setFrameImage(int frameIndex, const QImage &image, bool ful
     m_fullResolution = fullResolution;
     m_image = image;
     m_error.clear();
+    requestPredictionGrid();
     update();
 }
 
@@ -136,6 +142,7 @@ void MacroblockView::setFrameError(int frameIndex, const QString &error)
 void MacroblockView::setGridVisible(bool visible)
 {
     m_showGrid = visible;
+    requestPredictionGrid();
     update();
 }
 
@@ -153,9 +160,101 @@ void MacroblockView::setQpOverlayVisible(bool visible)
 
 void MacroblockView::refreshFrameData()
 {
+    rebuildPredictionGrid();
     // Re-evaluate the same cursor location when async block data arrives.
     if (m_hover.x() >= 0 && isVisible() && !m_panning) showBubble();
     update();
+}
+
+void MacroblockView::requestPredictionGrid()
+{
+    // Preview gets priority. Reuse the debounced per-frame MV/intra task only
+    // for the visible picture, never for every thumbnail in the list.
+    if(!isVisible()||!m_showGrid||m_image.isNull()||!m_stream||m_stream->codec!=Codec::Avc
+        ||m_frameIndex<0||m_frameIndex>=m_stream->frames.size())return;
+    const auto &f=m_stream->frames[m_frameIndex];
+    if(!f.motionVectorsReady&&f.motionVectorsError.isEmpty())Q_EMIT motionRequested(m_frameIndex);
+}
+
+void MacroblockView::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    requestPredictionGrid();
+}
+
+void MacroblockView::rebuildPredictionGrid()
+{
+    m_avcIntraGrid.clear();m_avcInterGrid.clear();
+    if(!m_stream||m_stream->codec!=Codec::Avc||m_frameIndex<0||m_frameIndex>=m_stream->frames.size())return;
+    const auto &f=m_stream->frames[m_frameIndex];
+    if(!f.motionVectorsReady)return;
+    // Cache source-coordinate paths: hovering, zooming and panning must not
+    // rebuild hundreds of thousands of per-block drawing commands.
+    QSet<quint64> intraParents, intraGroups;
+    for(const auto &b:f.intraPredictions){
+        if(b.width<=0||b.height<=0||b.x<0||b.y<0)continue;
+        if(std::min(b.width,b.height)<=4){
+            // Retain the 16x16 macroblock and show its occupied 8x8 groups.
+            // These are visual groups, not a change to Intra_4x4 prediction.
+            const int gx=b.x/8*8,gy=b.y/8*8;
+            const quint64 groupKey=(quint64(gx)<<32)|quint64(gy);
+            if(!intraGroups.contains(groupKey)){
+                intraGroups.insert(groupKey);m_avcIntraGrid[8].addRect(gx,gy,8,8);
+            }
+            const int x=b.x/16*16,y=b.y/16*16;
+            const quint64 key=(quint64(x)<<32)|quint64(y);
+            if(intraParents.contains(key))continue;
+            intraParents.insert(key);m_avcIntraGrid[16].addRect(x,y,16,16);
+        }else m_avcIntraGrid[std::min(b.width,b.height)].addRect(b.x,b.y,b.width,b.height);
+    }
+    QSet<quint64> seen;
+    for(const auto &v:f.motionVectors){
+        int x=v.centerX-v.width/2,y=v.centerY-v.height/2,w=v.width,h=v.height;
+        if(x<0||y<0||x>=m_stream->width||y>=m_stream->height||w<=0||h<=0)continue;
+        // Inter 4x4/4x8/8x4 subpartitions live inside an 8x8 partition.
+        // Collapse to its outline, not to an empty area; deduplicate siblings
+        // as well as identical L0/L1 regions.
+        if(std::min(w,h)<=4){x=x/8*8;y=y/8*8;w=h=8;}
+        const quint64 key=(quint64(x)<<48)|(quint64(y)<<32)|(quint64(w)<<16)|quint64(h);
+        if(seen.contains(key))continue; // L0 and L1 often cover the same region.
+        seen.insert(key);
+        m_avcInterGrid[std::min(w,h)].addRect(x,y,w,h);
+    }
+}
+
+void MacroblockView::paintPredictionGrid(QPainter &painter,const QRectF &picture) const
+{
+    painter.save();
+    painter.setClipRect(picture,Qt::IntersectClip);
+    painter.translate(picture.topLeft());
+    const double sx=picture.width()/m_stream->width,sy=picture.height()/m_stream->height;
+    painter.scale(sx,sy);painter.setRenderHint(QPainter::Antialiasing,false);painter.setBrush(Qt::NoBrush);
+    const auto draw=[&](const QMap<int,QPainterPath> &paths,const QColor &color){
+        QPen pen(color,.85);pen.setCosmetic(true);painter.setPen(pen);
+        for(auto it=paths.cbegin();it!=paths.cend();++it)
+            if(it.key()*std::min(sx,sy)>=2.)painter.drawPath(it.value());
+    };
+    draw(m_avcInterGrid,QColor(65,220,225,180));
+    draw(m_avcIntraGrid,QColor(255,185,90,205));
+    // Fine inter partitions are local to the hovered macroblock, like the
+    // intra overlay below. Do not scan the whole frame on each mouse move.
+    if(m_hover.x()>=0){
+        const auto &frame=m_stream->frames[m_frameIndex];
+        QPainterPath fine;
+        QSet<quint64> seen;
+        for(int id:frame.motionByMacroblock.value(m_hover.y()*frame.unitColumns+m_hover.x())){
+            const auto &v=frame.motionVectors.at(id);
+            if(v.width<=0||v.height<=0||std::min(v.width,v.height)>4)continue;
+            const int x=v.centerX-v.width/2,y=v.centerY-v.height/2;
+            if(x<0||y<0)continue;
+            const quint64 key=(quint64(x)<<48)|(quint64(y)<<32)|(quint64(v.width)<<16)|quint64(v.height);
+            if(seen.contains(key))continue;
+            seen.insert(key);fine.addRect(x,y,v.width,v.height);
+        }
+        QPen pen(QColor(65,220,225,210),1.);pen.setCosmetic(true);painter.setPen(pen);
+        painter.drawPath(fine);
+    }
+    painter.restore();
 }
 
 void MacroblockView::setZoom(double zoom)
@@ -274,8 +373,12 @@ void MacroblockView::clampPan()
     m_pan.setY(std::clamp(m_pan.y(), -maximumY, maximumY));
 }
 
-QColor MacroblockView::regionColor(const QString &type) const
+QColor MacroblockView::regionColor(const QString &type, int sliceIndex) const
 {
+    // Multi-slice pictures use identity, not prediction type, for color.
+    // Stable across hover/zoom; single-slice pictures retain the old I/P/B tint.
+    if(sliceIndex>=0)
+        return QColor::fromHsv(int(std::fmod(205. + sliceIndex * 137.508,360.)),170,245,78);
     if (type == "I" || type == "SI")
         return QColor(244, 162, 97, 78);
     if (type == "P" || type == "SP")
@@ -329,7 +432,9 @@ void MacroblockView::paintEvent(QPaintEvent *)
     if (m_showSlices) {
         for (const auto &region : frame.regions) {
             painter.setPen(Qt::NoPen);
-            painter.setBrush(regionColor(region.type));
+            const bool multiSlice=frame.regions.size()>1
+                &&(m_stream->codec==Codec::Avc||m_stream->codec==Codec::Hevc);
+            painter.setBrush(regionColor(region.type,multiSlice?region.sliceIndex:-1));
             for (int address = region.start; address < region.end; ++address) {
                 const int row = address / frame.unitColumns;
                 const int column = address % frame.unitColumns;
@@ -399,7 +504,9 @@ void MacroblockView::paintEvent(QPaintEvent *)
         if (frame.unitRows % step != 0)
             painter.drawLine(picture.bottomLeft(), picture.bottomRight());
 
-        if (m_stream->codec == Codec::Hevc && frame.hevcCodingUnitsReady) {
+        if (m_stream->codec == Codec::Avc) {
+            paintPredictionGrid(painter,picture);
+        } else if (m_stream->codec == Codec::Hevc && frame.hevcCodingUnitsReady) {
             for (const auto &unit : frame.hevcCodingUnits) {
                 QColor lineColor = unit.prediction == QStringLiteral("帧内预测")
                     ? QColor(255, 185, 90, 205) : QColor(65, 220, 225, 190);
@@ -422,7 +529,7 @@ void MacroblockView::paintEvent(QPaintEvent *)
     }
 
     painter.setPen(QPen(QColor(255, 255, 255, 125), 1));
-    for (const auto &region : frame.regions) {
+    if(m_showSlices) for (const auto &region : frame.regions) {
         const int row = region.start / frame.unitColumns;
         const int column = region.start % frame.unitColumns;
         const QRectF startRect = unitRect(frame, column, row, picture);
@@ -443,6 +550,19 @@ void MacroblockView::paintEvent(QPaintEvent *)
         painter.setPen(QPen(QColor("#19c2c9"), 1));
         painter.setBrush(Qt::NoBrush);
         painter.drawRect(unitRect(frame, m_hover.x(), m_hover.y(), picture));
+    }
+    paintIntraOverlay(painter,picture);
+    if(m_showGrid&&m_stream->codec==Codec::Avc){
+        QString text=QStringLiteral("橙：帧内块 / 8×8 分组 · 青：MV 导出区域 · 灰：16×16 宏块");
+        if(!frame.motionVectorsError.isEmpty())text+=QStringLiteral(" · 细分未获取");
+        else if(!frame.motionVectorsReady)text+=m_image.isNull()?QStringLiteral(" · 等待预览"):QStringLiteral(" · 细分加载中…");
+        else if(!frame.intraPredictionsError.isEmpty())text+=QStringLiteral(" · 帧内模式未导出");
+        else text+=QStringLiteral(" · 4×4 等小块悬停显示");
+        const QRectF label=viewport.adjusted(5,5,-5,0);
+        const QString elided=painter.fontMetrics().elidedText(text,Qt::ElideRight,int(label.width()-12));
+        const QRectF background(label.x(),label.y(),painter.fontMetrics().horizontalAdvance(elided)+12,painter.fontMetrics().height()+8);
+        painter.fillRect(background,QColor(8,13,19,205));painter.setPen(QColor("#c3d1de"));
+        painter.drawText(background.adjusted(6,0,-6,0),Qt::AlignVCenter,elided);
     }
     painter.restore();
 }
@@ -688,6 +808,65 @@ void MacroblockView::hideBubble()
     if (m_hoverBubble) m_hoverBubble->hide();
 }
 
+QVector<IntraPredictionInfo> MacroblockView::hoveredIntraBlocks() const {
+    if(!m_stream||m_frameIndex<0||m_frameIndex>=m_stream->frames.size()||m_hover.x()<0)return {};
+    const auto &frame=m_stream->frames[m_frameIndex];
+    if(m_stream->codec==Codec::Avc){
+        QVector<IntraPredictionInfo> result;
+        for(int i:frame.intraByMacroblock.value(m_hover.y()*frame.unitColumns+m_hover.x()))result.append(frame.intraPredictions.at(i));
+        return result;
+    }
+    if(m_stream->codec==Codec::Hevc&&m_hoverCu>=0&&m_hoverCu<frame.hevcCodingUnits.size())return frame.hevcCodingUnits[m_hoverCu].intraPredictions;
+    if(m_stream->codec==Codec::Av1&&m_hoverCu>=0&&m_hoverCu<frame.av1CodingBlocks.size()){
+        const auto &b=frame.av1CodingBlocks[m_hoverCu];
+        if(!b.intraBlockCopy&&b.referenceFrames.contains("INTRA FRAME"))return {{b.x,b.y,b.codedWidth,b.codedHeight,0,-1}};
+    }
+    return {};
+}
+
+QString MacroblockView::intraDetails(const QVector<IntraPredictionInfo> &blocks) const {
+    const QRectF picture=pictureRect();
+    const QPointF pixel((m_hoverPosition.x()-picture.x())*m_stream->width/picture.width(),(m_hoverPosition.y()-picture.y())*m_stream->height/picture.height());
+    for(const auto &b:blocks)if(QRectF(b.x,b.y,b.width,b.height).contains(pixel)){
+        const bool avc=m_stream->codec==Codec::Avc;
+        const auto visual=avc?avcIntraVisual(b.width,b.mode):hevcIntraVisual(b.mode);
+        const auto chroma=avc?avcIntraVisual(b.width,b.chromaMode,true):hevcIntraVisual(b.chromaMode);
+        return QStringLiteral("<b style='color:#ffbd66'>帧内预测 · 当前子块 (%1,%2) %3×%4</b><br>"
+            "亮度模式：%5 · %6<br>色度模式：%7 · %8<br>当前宏块 / CU 共 %9 个帧内预测块<br>"
+            "<span style='color:#a5b7c8'>橙色：参考邻边 → 块内的预测方向示意，不是运动矢量。<br>邻边高亮为模式使用的方向，不表示边界采样一定可用。</span><br>")
+            .arg(b.x).arg(b.y).arg(b.width).arg(b.height).arg(b.mode).arg(visual.name.toHtmlEscaped())
+            .arg(b.chromaMode).arg(chroma.name.toHtmlEscaped()).arg(blocks.size());
+    }
+    return QStringLiteral("帧内预测模式：当前位置未获取<br>");
+}
+
+void MacroblockView::paintIntraOverlay(QPainter &painter,const QRectF &picture) const {
+    const auto blocks=hoveredIntraBlocks();
+    if(blocks.isEmpty())return;
+    painter.save();painter.setRenderHint(QPainter::Antialiasing);
+    for(const auto &b:blocks){
+        const QRectF area=sourceRect(b.x,b.y,b.width,b.height,picture);
+        painter.setPen(QPen(QColor(255,189,102,120),1));painter.setBrush(Qt::NoBrush);painter.drawRect(area);
+        if(!area.contains(m_hoverPosition))continue;
+        const auto v=m_stream->codec==Codec::Avc?avcIntraVisual(b.width,b.mode):m_stream->codec==Codec::Hevc?hevcIntraVisual(b.mode)
+            :av1IntraVisual(m_stream->frames[m_frameIndex].av1CodingBlocks[m_hoverCu]);
+        painter.fillRect(area,QColor(255,189,102,35));painter.setPen(QPen(QColor("#ffbd66"),2));
+        if(v.top)painter.drawLine(area.topLeft(),area.topRight());
+        if(v.left)painter.drawLine(area.topLeft(),area.bottomLeft());
+        const double norm=std::hypot(v.direction.x(),v.direction.y());
+        if(norm>.0001&&area.width()>7&&area.height()>7){
+            const QPointF direction=v.direction/norm;
+            const double length=std::min(area.width(),area.height())*.65;
+            const QPointF start=area.center()-direction*length*.5,end=area.center()+direction*length*.5;
+            painter.drawLine(start,end);
+            const QPointF normal(-direction.y(),direction.x());
+            const double tip=std::min(7.,length*.3);
+            painter.drawLine(end,end-direction*tip+normal*tip*.5);painter.drawLine(end,end-direction*tip-normal*tip*.5);
+        }else if(area.width()>45&&area.height()>22){painter.drawText(area,Qt::AlignCenter,v.name.section(' ',0,0));}
+    }
+    painter.restore();
+}
+
 QString MacroblockView::blockDetails(int address)
 {
     if(m_stream->codec==Codec::Raw)return rawPixelDescription(m_stream->rawFormat,m_rawBytes,address%m_stream->width,address/m_stream->width);
@@ -700,7 +879,7 @@ QString MacroblockView::blockDetails(int address)
         return label + QStringLiteral("：范围未获取<br>");
     };
     const auto ffmpegMotion = [&](bool intra) {
-        if (intra) return QStringLiteral("<b>运动方向：不适用（帧内 / PCM）</b><br>");
+        if (intra) return QStringLiteral("<b>运动矢量：不适用（帧内 / PCM）</b><br>");
         if (!frame.motionVectorsError.isEmpty()) return QStringLiteral("<b>MV 未获取：</b>%1<br>").arg(safe(frame.motionVectorsError));
         if (!frame.motionVectorsReady) {
             Q_EMIT motionRequested(m_frameIndex);
@@ -727,7 +906,10 @@ QString MacroblockView::blockDetails(int address)
                 .arg(u.codedSize).arg(u.width).arg(u.height).arg(safe(u.partitionName), safe(u.prediction), value(u.qp),
                     u.approximateBytes < 0 ? QStringLiteral("未获取") : QStringLiteral("%1 bytes（CABAC 近似值）").arg(u.approximateBytes))
                 + regionText(u.ctuAddress, QStringLiteral("Slice"));
-            if (u.prediction == QStringLiteral("帧内预测")) html += QStringLiteral("运动矢量：不适用（帧内预测）<br>");
+            if (u.prediction == QStringLiteral("帧内预测")) {
+                html += u.intraPredictionsReady?intraDetails(u.intraPredictions):QStringLiteral("帧内预测模式：未获取 · %1<br>").arg(safe(u.intraPredictionsError));
+                html += QStringLiteral("运动矢量：不适用（帧内预测）<br>");
+            }
             else if (!u.motionVectorsReady) html += QStringLiteral("MV 未获取：%1<br>").arg(safe(u.motionVectorsError));
             else if (u.motionVectors.isEmpty()) html += QStringLiteral("无有效帧间 MV 记录（不是零矢量）<br>");
             else {
@@ -748,8 +930,11 @@ QString MacroblockView::blockDetails(int address)
                 .arg(safe(b.predictionMode), safe(b.uvPredictionMode), safe(b.transformSize), safe(b.transformType),
                     value(b.qIndex), value(b.segmentId), b.skip ? QStringLiteral("是") : QStringLiteral("否"),
                     b.intraBlockCopy ? QStringLiteral("是") : QStringLiteral("否"), safe(b.referenceFrames));
-            if (!b.intraBlockCopy && b.referenceFrames.contains(QStringLiteral("INTRA FRAME")))
-                html += QStringLiteral("运动矢量：不适用（帧内预测）<br>");
+            if (!b.intraBlockCopy && b.referenceFrames.contains(QStringLiteral("INTRA FRAME"))) {
+                html += QStringLiteral("<b style='color:#ffbd66'>帧内预测：%1</b><br>UV angle_delta：%2<br>"
+                    "运动矢量：不适用（帧内预测）<br>橙色箭头为亮度预测方向示意，不是位移。<br>")
+                    .arg(av1IntraVisual(b).name.toHtmlEscaped()).arg(b.uvIntraAngleDelta==99?QStringLiteral("未获取"):QString::number(b.uvIntraAngleDelta));
+            }
             else if (!b.motionVectorsAvailable)
                 html += QStringLiteral("运动矢量：未导出（不是零矢量）<br>");
             else {
@@ -797,6 +982,9 @@ QString MacroblockView::blockDetails(int address)
     }
     const bool intra = !code.isEmpty() && QStringLiteral("PiI").contains(code.front());
     QString prediction = avcPredictionName(code);
+    const auto intraBlocks=hoveredIntraBlocks();
+    if(intra&&!intraBlocks.isEmpty()&&intraBlocks.first().mode>=0)
+        prediction=QStringLiteral("帧内 Intra_%1×%2").arg(intraBlocks.first().width).arg(intraBlocks.first().height);
     const int x = column * frame.unitSize, y = row * frame.unitSize;
     QString html = QStringLiteral("<b style='color:#54dce0'>F%1 · H.264 宏块 #%2</b><br>"
         "网格：列 %3 / 行 %4 · 像素 (%5, %6)<br>"
@@ -812,10 +1000,17 @@ QString MacroblockView::blockDetails(int address)
     html += QStringLiteral("<b>实际 QP：%1</b> · 日志标记：%2<br>预测：%3<br>分区：%4<br>")
         .arg(unit && unit->qp >= 0 ? QString::number(unit->qp) : QStringLiteral("未获取"),
              code.isEmpty() ? QStringLiteral("未获取") : code.toHtmlEscaped(),
-             prediction.toHtmlEscaped(), avcPartitionName(code).toHtmlEscaped());
+             prediction.toHtmlEscaped(), intra?QStringLiteral("帧内预测分块 / PCM（见下方）"):avcPartitionName(code).toHtmlEscaped());
     html += ffmpegMotion(intra);
+    if(intra&&code.front()!='P'){
+        if(!frame.motionVectorsReady&&frame.motionVectorsError.isEmpty()){
+            Q_EMIT motionRequested(m_frameIndex);html+=QStringLiteral("帧内预测模式：正在按需提取…<br>");
+        }else if(!frame.motionVectorsError.isEmpty()||!frame.intraPredictionsError.isEmpty()){
+            html+=QStringLiteral("帧内预测模式：未获取 · %1<br>").arg(safe(frame.motionVectorsError.isEmpty()?frame.intraPredictionsError:frame.motionVectorsError));
+        }else html+=intraDetails(hoveredIntraBlocks());
+    }else if(intra)html+=QStringLiteral("PCM：直接编码采样，不使用帧内预测方向。<br>");
     html += QStringLiteral("<span style='color:#a5b7c8'>来源：FFmpeg 解码日志；标记不等于 mb_type 数值。<br>"
-        "参考索引、帧内方向、变换系数 / 残差：未导出。</span>");
+        "帧内模式来自按需解码；参考索引、变换系数 / 残差未导出。</span>");
     if (code.contains('=')) html += QStringLiteral("<br>场编码标记：当前网格不是完整 MBAFF 地址映射。");
     if (!frame.decodedUnitsReady || !frame.decodedUnitsError.isEmpty())
         html += QStringLiteral("<br><span style='color:#f4a261'>%1</span>").arg(frame.decodedUnitsError.isEmpty()

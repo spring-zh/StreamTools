@@ -368,6 +368,9 @@ python3 -m http.server 8765
 - MPEG-4 Part 2 Visual 解析 Visual Object Sequence、VOL、GOV 和 VOP，显示 I/P/B/S-VOP、`vop_time_increment`、`vop_quant`、f-code、宏块实际 QP/预测类型、参考关系与 QP 热力图
 - AV1 解析 OBU header、Sequence Header、Frame Header / Frame OBU、Tile Group 与 Metadata OBU，显示 profile/level、位深、色度采样、Superblock 尺寸、Order Hint、reference slots 和 `refresh_frame_flags`
 - AV1 通过 libaom inspection 按需导出真实 Coding Block；支持 4×4 到 128×128 及 4×8、8×4、16×64、64×16 等非方形块，显示 Y/UV 预测模式、变换尺寸/类型、块级 QIndex、Segment、Skip、IntraBC、参考帧和运动矢量，并提供 QIndex 热力图与当前帧统计
+- Slice 分区着色：H.264 / H.265 多 Slice 帧按 Slice 编号分配颜色，即使预测类型相同也能区分；单 Slice 帧保留 I/P/B 类型色。悬停查看所属编号，关闭分区开关同时隐藏填色和边界。仅更改显示，不增加解码任务；覆盖范围仍按起始地址推导，并未补充 Tiles 等复杂扫描排列的精确映射。
+- 帧内预测悬停提示：H.264 按实际 4×4 / 8×8 / 16×16 子块显示亮度和色度模式，H.265 按 PU 显示模式，AV1 显示基准角度和 angle_delta（以及 Filter Intra / Palette）。橙色箭头是参考邻边到块内的预测方向示意，不是运动矢量；DC / 平面 / PCM 等不绘制单一方向箭头。H.264 与 MV 共用按需任务和缓存：开启网格时，当前可见帧预览到达后请求细分；也可由悬停触发。HEVC / AV1 复用已有块解析，不额外启动一次解码。请同步更新随包辅助程序；旧版缺失字段会明确提示，不猜测方向。H.264 场编码 / MBAFF、非零左上裁剪仍不支持该映射，4:4:4 色度模式不从亮度推测。
+- H.264 网格：灰色为 16×16 宏块边界，橙色为帧内预测块及其分组外框，青色为 MV 导出区域及其外层分区（不是变换块）。默认显示较大分块；4×4、4×8、8×4 等小块仅在鼠标悬停的宏块内展开，移开收起，无需单击锁定。含 4×4 的区域默认保留对应 8×8 网格：帧内 Intra_4x4 同时保留 16×16 宏块外框与 8×8 可视分组，实际预测模式仍为 4×4；帧间小分区保留所属 8×8 分区外框。全帧网格路径缓存，悬停只读取当前宏块索引，不遍历全帧；过密的大块网格放大后显示。不为缩略图列表逐帧提取细分数据，未获取时保留宏块边界。
 - AV1 与 H.265 块分析采用“当前帧优先”：根网格和 Slice 范围立即显示；选中帧画面一生成就以正常优先级单独补充叶子块，完成后再低优先级预取可见帧；切换帧会取消旧预取。H.265 只输出请求帧的 CU 文本，AV1 只序列化目标范围的 inspection JSON
 - H.265 预览区分 IDR/BLA、CRA 与前导 RASL：从 CRA 按需解码时会校正被抑制图像造成的编号偏移，并按 MP4 PTS 将显示顺序画面对回解码顺序帧；真正失败的缩略图会显示错误状态，重新选中可重试
 - H.265 通过参考解码器按需导出 CTU 内部四叉树；独立的“CTU / CU”页面显示每个叶子 CU 的编码尺寸、深度、分区模式、预测类别、QP 和近似 CABAC 字节数

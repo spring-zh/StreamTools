@@ -15,6 +15,15 @@ Upstream 8.0.1 does not populate these tables for B pictures. The patch does not
 change motion compensation and is inactive for normal preview decoding.
 Field-vector mapping is not supported by the helper and is rejected explicitly.
 
+`h264-intra-modes.patch` adds the private `bitscope_intra_target` decoder option.
+For the requested packet PTS only, it exports the reconstructed luma prediction
+mode of each 4x4 / 8x8 / 16x16 intra block and the chroma mode. Edge-specific DC
+implementations are normalized to the standard DC mode; PCM is marked separately.
+The helper captures these records in the same decode pass as motion vectors and
+appends a `BSINTRA1` section. This option defaults to disabled and does not change
+reconstruction. Interlaced/MBAFF and nonzero top/left crops remain explicitly
+unsupported; 4:4:4 chroma directions are not inferred from the luma modes.
+
 Build source and instructions are in `scripts/avc-motion-helper/main.cpp` and
 `scripts/build-motion-helper.sh` in the BitScope source tree. The build outputs
 include FFmpeg's license, this patch, helper source and the build script.

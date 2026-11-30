@@ -5,6 +5,10 @@ BitScope can optionally bundle the official `inspect` example built from
 The executable is renamed to `av1inspect` inside the application bundle.
 BitScope applies `inspect-output-start.patch` so reference frames can still be
 decoded without serializing block JSON for frames outside the requested range.
+`intra-details.patch` adds luma/chroma angle deltas, filter-intra mode and luma
+palette size to the existing mode JSON output. This reuses the same inspection
+pass. Older helpers remain readable, but BitScope does not draw a directional
+arrow when the exact angle and special-mode metadata are unavailable.
 
 Windows source builds also apply `nasm-help-compat.patch`: query `-hO` for
 optimization help and `-hf` for object formats, so NASM 3's split help output

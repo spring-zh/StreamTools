@@ -24,6 +24,8 @@
 #include <QElapsedTimer>
 #include <QThread>
 #include <QMouseEvent>
+#include <QPainter>
+#include <QLayout>
 #include <QScreen>
 #include <QComboBox>
 #include <QSpinBox>
@@ -34,6 +36,8 @@
 void testRawVideo();
 void testFramePsnr();
 void testPiqe();
+bitscope::StreamPtr testAvcMmco();
+void testIntraPrediction();
 
 static void require(bool condition, const char *message)
 {
@@ -89,6 +93,18 @@ struct HevcMotionTest {
             for (const auto &v : vectors) area += v.width * v.height;
             require(area == 64 * 64, "PU regions cover coded CU");
         }
+        write("decoder_cupu.txt","<7,0> 3\n");write("decoder_pred.txt","<7,0> 2 2 2 2\n");
+        write("decoder_intra.txt","<7,0> 26 36 10 36 0 36 1 36\n");
+        result=provider.parseOutput(nullptr);
+        const auto blocks=result.frames[0][0].intraPredictions;
+        require(result.frames[0][0].intraPredictionsReady&&blocks.size()==4&&blocks[1].x==32&&blocks[2].y==32
+            &&blocks[0].mode==26&&blocks[0].chromaMode==36,"HEVC intra per-PU modes and Z-order geometry");
+        write("decoder_intra.txt","<8,0> 26 36 10 36 0 36 1 36\n");result=provider.parseOutput(nullptr);
+        require(!result.frames[0][0].intraPredictionsReady&&result.frames[0][0].intraPredictions.isEmpty(),"wrong POC intra rejected");
+        write("decoder_intra.txt","<7,0> 26 36 10\n");result=provider.parseOutput(nullptr);
+        require(!result.frames[0][0].intraPredictionsReady&&result.frames[0][0].intraPredictions.isEmpty(),"partial intra does not leak");
+        write("decoder_cupu.txt","<7,0> 0\n");write("decoder_pred.txt","<7,0> 2\n");write("decoder_intra.txt","<7,0> -2 -2\n");result=provider.parseOutput(nullptr);
+        require(result.frames[0][0].intraPredictionsReady&&result.frames[0][0].intraPredictions[0].mode==-2,"PCM has explicit non-prediction marker");
     }
 };
 // Offscreen Qt does not provide NSView/HWND handles. Native title-bar behavior
@@ -164,11 +180,120 @@ struct PreviewProviderDiagnosticsTest {
 };
 
 struct MainWindowStatusTest {
+    static void sliceOverlayColors(){
+        for(Codec codec:{Codec::Avc,Codec::Hevc}){
+            auto stream=std::make_shared<StreamInfo>();stream->codec=codec;stream->width=stream->height=32;
+            FrameInfo f;f.index=0;f.unitSize=16;f.unitColumns=f.unitRows=2;f.motionVectorsReady=true;
+            f.regions={{0,0,2,"P",-1},{1,2,4,"P",-1}};stream->frames={f};
+            MacroblockView view;view.resize(640,640);view.setStream(stream);view.setFrame(0);view.setGridVisible(false);
+            QImage image(32,32,QImage::Format_RGB32);image.fill(QColor("#404040"));view.setFrameImage(0,image);
+            const auto render=[&]{QImage result(view.size(),QImage::Format_RGB32);result.fill(Qt::black);view.render(&result);return result;};
+            const auto picture=view.pictureRect();
+            const QPoint a=(picture.topLeft()+QPointF(picture.width()*.25,picture.height()*.25)).toPoint();
+            const QPoint b=(picture.topLeft()+QPointF(picture.width()*.25,picture.height()*.75)).toPoint();
+            const auto colored=render();require(colored.pixelColor(a)!=colored.pixelColor(b),"same P type different slices have different overlay colors");
+            require(render()==colored,"slice colors stable across repaints");
+            for(const QString &type:{QStringLiteral("I"),QStringLiteral("P"),QStringLiteral("B")})
+                require(view.regionColor(type,0)!=view.regionColor(type,1),"all prediction types support per-slice colors");
+            view.setSliceOverlayVisible(false);const auto disabled=render();
+            stream->frames[0].regions.clear();require(render()==disabled,"disabled slice overlay hides both tint and boundary lines");
+            stream->frames[0].regions={{0,0,4,"P",-1}};view.setSliceOverlayVisible(true);
+            const auto single=render();require(single.pixelColor(a)==single.pixelColor(b),"single slice retains uniform type tint");
+            require(view.regionColor("P")==QColor(88,166,255,72),"single slice P color unchanged");
+        }
+    }
+    static void predictionGrid(){
+        auto stream=std::make_shared<StreamInfo>();stream->codec=Codec::Avc;stream->width=stream->height=32;
+        FrameInfo f;f.index=0;f.unitSize=16;f.unitColumns=f.unitRows=2;f.motionVectorsReady=true;
+        for(int y=0;y<16;y+=4)for(int x=0;x<16;x+=4){
+            f.intraByMacroblock[0].append(f.intraPredictions.size());
+            f.intraPredictions.append({x,y,4,4,2,0});
+        }
+        f.intraPredictions.append({0,16,8,8,0,0});
+        MotionVectorInfo v;v.width=v.height=4;v.centerX=18;v.centerY=2;
+        f.motionVectors={v,v};f.motionByMacroblock[1]={0,1};
+        stream->frames={f,FrameInfo{}};
+        MacroblockView view;view.resize(640,640);view.setStream(stream);view.setFrame(0);
+        QImage image(32,32,QImage::Format_RGB32);image.fill(Qt::black);view.setFrameImage(0,image);
+        require(!view.m_avcIntraGrid.contains(4)&&view.m_avcIntraGrid.contains(8),"only larger intra grids cached globally");
+        require(view.m_avcIntraGrid[16].elementCount()==5,"intra 4x4 siblings collapse to one 16x16 outline");
+        require(view.m_avcIntraGrid[8].elementCount()==25,"four deduplicated 8x8 groups plus actual intra 8x8 block");
+        require(!view.m_avcInterGrid.contains(4)&&view.m_avcInterGrid[8].elementCount()==5,"inter 4x4 and duplicate L0/L1 retain one parent 8x8 outline");
+        const auto render=[&]{
+            QImage result(320,320,QImage::Format_RGB32);result.fill(Qt::black);
+            QPainter painter(&result);view.paintPredictionGrid(painter,QRectF(0,0,320,320));
+            view.paintIntraOverlay(painter,QRectF(0,0,320,320));return result;
+        };
+        const auto idle=render();
+        require(idle.pixelColor(40,20)==QColor(Qt::black)&&idle.pixelColor(200,20)==QColor(Qt::black),"fine intra/inter edges hidden without hover");
+        require(idle.pixelColor(160,100)!=QColor(Qt::black),"intra 4x4 parent 16x16 outline visible without hover");
+        require(idle.pixelColor(80,20)!=QColor(Qt::black)&&idle.pixelColor(20,80)!=QColor(Qt::black),
+            "intra 4x4 regions retain both 8x8 grouping lines without hover");
+        require(idle.pixelColor(240,20)!=QColor(Qt::black),"inter 4x4 parent 8x8 outline visible without hover");
+        require(idle.pixelColor(80,180)!=QColor(Qt::black),"8x8 grid visible without hover");
+        view.m_hover={0,0};view.m_hoverPosition={-1,-1};const auto intra=render();
+        require(intra.pixelColor(40,20)!=QColor(Qt::black)&&intra.pixelColor(200,20)==QColor(Qt::black),"hover reveals only local intra 4x4 grid");
+        view.m_hover={1,0};const auto inter=render();
+        require(inter.pixelColor(40,20)==QColor(Qt::black)&&inter.pixelColor(200,20)!=QColor(Qt::black),"hover switches local 4x4 grid to inter MB");
+        view.m_hover={-1,-1};require(render()==idle,"leaving restores coarse grid");
+        view.setFrame(1);require(view.m_avcIntraGrid.isEmpty()&&view.m_avcInterGrid.isEmpty(),"frame switch clears cached grid");
+        int requests=0;QObject::connect(&view,&MacroblockView::motionRequested,[&](int){++requests;});
+        view.show();QApplication::processEvents();require(requests==0,"no grid decode before preview");
+        view.setGridVisible(false);view.setFrameImage(1,image);require(requests==0,"disabled grid does not request decode");
+        view.setGridVisible(true);require(requests==1,"visible preview requests debounced grid data");
+        view.hide();view.setFrameImage(1,image);require(requests==1,"hidden preview does not request decode");
+    }
+    static void intraHover(){
+        auto stream=std::make_shared<StreamInfo>();stream->codec=Codec::Avc;stream->width=stream->height=32;
+        FrameInfo f;f.index=0;f.unitSize=16;f.unitColumns=f.unitRows=2;f.decodedUnitsReady=f.motionVectorsReady=true;
+        f.decodedUnits.resize(4);for(auto &u:f.decodedUnits){u.decoderType="i";u.qp=24;}
+        f.intraPredictions={{0,0,8,8,0,0},{8,0,8,8,1,0},{0,8,8,8,2,0},{8,8,8,8,3,0}};f.intraByMacroblock[0]={0,1,2,3};stream->frames={f};
+        MacroblockView view;view.resize(900,640);view.setStream(stream);view.setFrame(0);
+        QImage image(32,32,QImage::Format_RGB32);image.fill(QColor("#334458"));view.setFrameImage(0,image);view.show();QApplication::processEvents();
+        auto hover=[&](int x,int y){const auto rect=view.pictureRect();const QPointF p(rect.x()+rect.width()*x/32.,rect.y()+rect.height()*y/32.);
+            QMouseEvent e(QEvent::MouseMove,p,view.mapToGlobal(p.toPoint()),Qt::NoButton,Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(&view,&e);QApplication::processEvents();};
+        hover(3,3);require(view.m_hoverBubble->text().contains("Vertical")&&view.m_hoverBubble->text().contains("8×8"),"hover reads actual intra subblock");
+        hover(11,3);require(view.m_hoverBubble->text().contains("Horizontal"),"same macroblock switches intra direction per subblock");
+        hover(3,11);require(view.m_hoverBubble->text().contains("DC"),"non-directional DC explicitly named");
+        hover(11,11);
+        const auto capture=qEnvironmentVariable("BITSCOPE_INTRA_SCREENSHOT");if(!capture.isEmpty()){view.grab().save(capture);view.m_hoverBubble->grab().save(capture+".bubble.png");}
+        hover(20,20);require(view.hoveredIntraBlocks().isEmpty(),"moving away does not retain old intra overlay");
+        view.close();
+    }
+    static void mmcoUi(const StreamPtr &stream) {
+        MainWindow window;
+        window.m_stream=stream;
+        window.showFrame(0);
+        require(window.m_referenceMarking->topLevelItemCount()==1,"MMCO group per slice");
+        auto *root=window.m_referenceMarking->topLevelItem(0);
+        require(root->text(3).contains("MMCO 5"),"MMCO reset summary visible");
+        require(root->childCount()==9,"nal_ref_idc, mode and seven operations visible");
+        require(root->child(4)->childCount()==2,"MMCO 3 contains both operands");
+        if(!qEnvironmentVariableIsEmpty("BITSCOPE_MMCO_SCREENSHOT")){
+            window.resize(1500,900);window.m_model->setStream(stream);
+            window.m_tabs->setCurrentWidget(window.m_slicePage);window.show();QApplication::processEvents();
+            require(window.grab().save(qEnvironmentVariable("BITSCOPE_MMCO_SCREENSHOT")),"MMCO screenshot");
+        }
+        window.showNal(stream->frames.first().sliceNalIndices.first());
+        require(window.m_referenceMarking->topLevelItemCount()==1,"NAL mode contains marking details");
+        window.clearDetails("test");
+        require(window.m_referenceMarking->topLevelItemCount()==0,"clear stale marking tree");
+    }
     static void fullPreviewUi(){
         MainWindow window;window.m_currentFrame=0;window.m_macroView->setFrame(0);
+        auto *pictureLayout=window.m_macroView->parentWidget()->layout();
+        require(pictureLayout->indexOf(window.m_previewQuality)==pictureLayout->indexOf(window.m_macroView)+1,
+            "preview quality is directly below picture");
+        require(pictureLayout->itemAt(pictureLayout->count()-1)->widget()==window.m_previewQuality,
+            "quality replaces old bottom hover hint");
+        require(!window.m_previewQuality->wordWrap(),"preview footer stays on one line");
+        require(window.m_table->columnWidth(2)==133,"frame type column narrowed by 30 percent");
         QImage small(320,180,QImage::Format_RGB32),large(1920,1080,QImage::Format_RGB32);small.fill(Qt::blue);large.fill(Qt::green);
         window.m_previews->thumbnailReady(0,small);require(window.m_macroView->m_image.size()==small.size(),"thumbnail shown immediately");
         window.m_fullPreviews->fullFrameReady(0,large);require(window.m_macroView->m_image.size()==large.size(),"selected full frame replaces thumbnail");
+        const QString quality=window.m_previewQuality->text();
+        window.m_macroView->unitHovered(QStringLiteral("test block"));window.m_macroView->unitHovered({});
+        require(window.m_previewQuality->text()==quality,"hover cannot replace resolution footer");
         window.m_previews->thumbnailReady(0,small);require(window.m_macroView->m_image.size()==large.size(),"late thumbnail cannot downgrade full image");
         require(window.m_model->thumbnail(0).size()==small.size(),"list still holds small thumbnail");
         window.m_fullPreviews->fullFrameReady(1,small);require(window.m_macroView->m_image.size()==large.size(),"stale frame cannot replace current image");
@@ -236,7 +361,7 @@ struct MainWindowStatusTest {
         require(quality&&quality->count()==2&&quality->widget(0)->isAncestorOf(window.m_psnr)&&quality->widget(1)->isAncestorOf(window.m_piqe),"quality tab contains both assessment modes");
         require(window.m_tabs->tabText(window.m_tabs->indexOf(quality))==QStringLiteral("画质评估")&&!window.m_summary->isAncestorOf(window.m_psnr),"PSNR moved out of summary");
         require(window.m_macroView->m_rawBytes.size()==6&&!window.m_macroView->m_image.isNull(),"raw selected full image");
-        require(!window.m_tabs->isTabVisible(window.m_tabs->indexOf(window.m_slices))&&!window.m_tabs->isTabVisible(window.m_tabs->indexOf(window.m_cuTree)),"raw hides encoded-only panels");
+        require(!window.m_tabs->isTabVisible(window.m_tabs->indexOf(window.m_slicePage))&&!window.m_tabs->isTabVisible(window.m_tabs->indexOf(window.m_cuTree)),"raw hides encoded-only panels");
         require(window.m_table->isColumnHidden(4)&&window.m_rawPlane->count()==4,"raw hides POC and exposes planes");
         require(window.m_macroView->blockDetails(0).contains("Y 16"),"pixel tooltip uses original sample");
         const auto original=window.m_stream;
@@ -253,7 +378,7 @@ struct MainWindowStatusTest {
         window.m_watcher.setFuture(QtConcurrent::run([encoded]{return encoded;}));
         timer.restart();while(window.m_stream!=encoded&&timer.elapsed()<5000){QApplication::processEvents();QThread::msleep(1);}
         require(window.m_stream==encoded&&window.m_mode->isEnabled()&&window.m_rawPlane->isHidden(),"encoded controls restored after raw import");
-        require(!window.m_table->isColumnHidden(4)&&window.m_tabs->isTabVisible(window.m_tabs->indexOf(window.m_cuTree))&&window.m_tabs->isTabVisible(window.m_tabs->indexOf(window.m_slices)),"encoded columns and tabs restored");
+        require(!window.m_table->isColumnHidden(4)&&window.m_tabs->isTabVisible(window.m_tabs->indexOf(window.m_cuTree))&&window.m_tabs->isTabVisible(window.m_tabs->indexOf(window.m_slicePage)),"encoded columns and tabs restored");
         window.close();
     }
     static void hoverDetails()
@@ -548,6 +673,11 @@ int main(int argc, char **argv)
     testRawVideo();
     testFramePsnr();
     testPiqe();
+    bitscope::MainWindowStatusTest::mmcoUi(testAvcMmco());
+    testIntraPrediction();
+    bitscope::MainWindowStatusTest::sliceOverlayColors();
+    bitscope::MainWindowStatusTest::predictionGrid();
+    bitscope::MainWindowStatusTest::intraHover();
     bitscope::MainWindowStatusTest::rawImport();
     bitscope::MainWindowStatusTest::qualityUi();
     bitscope::MainWindowStatusTest::qualityRawUi();

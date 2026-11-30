@@ -35,6 +35,8 @@ def build_ffmpeg(work, aom_prefix, jobs, archive=None):
     run(["tar", "-xf", archive, "--strip-components=1", "-C", source])
     motion_patch = ROOT / "third_party/ffmpeg-motion/mpeg4-b-mvs.patch"
     apply_patch(source, motion_patch)
+    intra_patch = ROOT / "third_party/ffmpeg-motion/h264-intra-modes.patch"
+    apply_patch(source, intra_patch)
     build = work / "ffmpeg-build"
     build.mkdir()
     temporary = build / "tmp"
@@ -67,9 +69,10 @@ def build_ffmpeg(work, aom_prefix, jobs, archive=None):
     for name in ("COPYING.LGPLv2.1", "COPYING.LGPLv3", "LICENSE.md"):
         shutil.copy2(source / name, notices / name)
     (notices / "SOURCE.txt").write_text(
-        f"Source: {FFMPEG_URL}\nSHA256: {FFMPEG_SHA256}\nPatch: mpeg4-b-mvs.patch\n"
+        f"Source: {FFMPEG_URL}\nSHA256: {FFMPEG_SHA256}\nPatches: mpeg4-b-mvs.patch, h264-intra-modes.patch\n"
         + "Configure options:\n" + "\n".join(options) + "\n", encoding="utf-8")
     shutil.copy2(motion_patch, notices)
+    shutil.copy2(intra_patch, notices)
     shutil.copy2(ROOT / "scripts/avc-motion-helper/main.cpp", notices / "bitscope-motion-main.cpp")
     return build / "ffmpeg"
 
@@ -131,6 +134,7 @@ def main():
     print("[2/3] Build AV1 inspection", flush=True)
     checkout(aom, "https://aomedia.googlesource.com/aom", AOM_COMMIT)
     apply_patch(aom, av1_patch)
+    apply_patch(aom, ROOT / "third_party/aom-inspection/intra-details.patch")
     apply_patch(aom, nasm_patch)
     cpu = "arm64" if args.arch == "arm64" else "x86_64"
     aom_prefix = work / "aom-install"
@@ -162,7 +166,9 @@ def main():
         "avc_motion": str(motion),
         "patches_sha256": {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
                            for p in (hevc_patch, av1_patch, nasm_patch,
-                                     ROOT / "third_party/ffmpeg-motion/mpeg4-b-mvs.patch")},
+                                     ROOT / "third_party/ffmpeg-motion/mpeg4-b-mvs.patch",
+                                     ROOT / "third_party/ffmpeg-motion/h264-intra-modes.patch",
+                                     ROOT / "third_party/aom-inspection/intra-details.patch")},
     }, indent=2) + "\n", encoding="utf-8")
     github_outputs({"hevc-analyzer": hevc, "av1-inspect": av1, "ffmpeg": ffmpeg,
                     "avc-motion": motion,

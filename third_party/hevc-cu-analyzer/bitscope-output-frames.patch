@@ -79,6 +79,13 @@ diff --git a/appgitlhevcdecoder/HM_18.0/TLibSysuAnalyzer/TSysuAnalyzerOutput.cpp
 
      ///< TU info
      xWriteOutTUInfo  ( pcCU, iLength, iOffset, 0 );   ///< Recursive write TU
+@@ -225,3 +255,6 @@
+       Int iLumaIntraDir   = pcCU->getIntraDir(CHANNEL_TYPE_LUMA,   iOffset+iPartAddOffset);
+       Int iChromaIntraDir = pcCU->getIntraDir(CHANNEL_TYPE_CHROMA, iOffset+iPartAddOffset);
++      if( pcCU->getSlice()->getSPS()->getChromaFormatIdc() == CHROMA_400 ) iChromaIntraDir = -1;
++      if( pcCU->getIPCMFlag(iOffset+iPartAddOffset) )
++        iLumaIntraDir = iChromaIntraDir = -2;
+       m_cIntraOutput << iLumaIntraDir << " " << iChromaIntraDir << " ";
 diff --git a/appgitlhevcdecoder/HM_18.0/TLibSysuAnalyzer/TSysuAnalyzerOutput.h b/appgitlhevcdecoder/HM_18.0/TLibSysuAnalyzer/TSysuAnalyzerOutput.h
 --- a/appgitlhevcdecoder/HM_18.0/TLibSysuAnalyzer/TSysuAnalyzerOutput.h
 +++ b/appgitlhevcdecoder/HM_18.0/TLibSysuAnalyzer/TSysuAnalyzerOutput.h

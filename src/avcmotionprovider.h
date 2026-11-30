@@ -17,8 +17,10 @@ public:
     void requestFrame(int frame);
     void cancel();
     static QString helperPath();
-    static QVector<MotionVectorInfo> parseOutput(const QByteArray &output, int frame, QString &error);
+    static QVector<MotionVectorInfo> parseOutput(const QByteArray &output, int frame, QString &error,
+        QVector<IntraPredictionInfo> *intra = nullptr, QString *intraError = nullptr);
 Q_SIGNALS:
+    void intraReady(int frame, const QVector<IntraPredictionInfo> &blocks, const QString &error);
     void ready(int frame, const QVector<MotionVectorInfo> &vectors);
     void unavailable(int frame, const QString &reason);
 private:

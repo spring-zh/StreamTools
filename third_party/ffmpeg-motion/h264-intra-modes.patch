@@ -1,0 +1,53 @@
+--- a/libavcodec/h264dec.h
++++ b/libavcodec/h264dec.h
+@@ -421,6 +421,7 @@
+ 
+     /* chroma_pred_mode for i4x4 or i16x16, else 0 */
+     uint8_t *chroma_pred_mode_table;
++    int bitscope_intra_target; // Private analyzer option: original AU identity in pts.
+     uint8_t (*mvd_table[2])[2];
+     uint8_t *direct_table;
+ 
+--- a/libavcodec/h264dec.c
++++ b/libavcodec/h264dec.c
+@@ -1090,6 +1090,7 @@
+ #define VD AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_DECODING_PARAM
+ #define VDX VD | AV_OPT_FLAG_EXPORT
+ static const AVOption h264_options[] = {
++    { "bitscope_intra_target", "Export intra modes for this packet PTS", OFFSET(bitscope_intra_target), AV_OPT_TYPE_INT, {.i64 = -1}, -1, INT_MAX, VD },
+     { "is_avc", "is avc", OFFSET(is_avc), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VDX },
+     { "nal_length_size", "nal_length_size", OFFSET(nal_length_size), AV_OPT_TYPE_INT, {.i64 = 0}, 0, 4, VDX },
+     { "enable_er", "Enable error resilience on damaged frames (unsafe)", OFFSET(enable_er), AV_OPT_TYPE_BOOL, { .i64 = -1 }, -1, 1, VD },
+--- a/libavcodec/h264_mb.c
++++ b/libavcodec/h264_mb.c
+@@ -803,6 +803,30 @@
+     const int mb_type = h->cur_pic.mb_type[mb_xy];
+     int is_complex    = CONFIG_SMALL || sl->is_complex ||
+                         IS_INTRA_PCM(mb_type) || sl->qscale == 0;
++
++    // Capture reconstructed prediction modes while the per-slice caches are
++    // still valid. Only one requested picture; no work for ordinary decoding.
++    if (h->bitscope_intra_target >= 0 && h->cur_pic.f->pts == h->bitscope_intra_target &&
++        IS_INTRA(mb_type) && !FIELD_OR_MBAFF_PICTURE(h)) {
++        const int size = IS_INTRA_PCM(mb_type) || IS_INTRA16x16(mb_type) ? 16 : IS_8x8DCT(mb_type) ? 8 : 4;
++        int chroma = sl->chroma_pred_mode;
++        if (chroma >= 4) chroma = 0; // Edge-specific DC implementations -> syntax DC.
++        if (!h->ps.sps->chroma_format_idc || CHROMA444(h)) chroma = -1;
++        for (int i = 0; i < 16; i += size == 16 ? 16 : size == 8 ? 4 : 1) {
++            const int x = sl->mb_x * 16 + ((i & 1) + ((i >> 2) & 1) * 2) * 4;
++            const int y = sl->mb_y * 16 + (((i >> 1) & 1) + (i >> 3) * 2) * 4;
++            int mode;
++            if (IS_INTRA_PCM(mb_type)) { mode = -2; chroma = -2; }
++            else if (size == 16) {
++                const int internal = sl->intra16x16_pred_mode;
++                mode = internal == VERT_PRED8x8 ? 0 : internal == HOR_PRED8x8 ? 1 : internal == PLANE_PRED8x8 ? 3 : 2;
++            } else {
++                mode = sl->intra4x4_pred_mode_cache[scan8[i]];
++                if (mode >= LEFT_DC_PRED && mode <= DC_128_PRED) mode = DC_PRED;
++            }
++            av_log(h->avctx, AV_LOG_INFO, "BSINTRA %d %d %d %d %d %d\n", x, y, size, size, mode, chroma);
++        }
++    }
+ 
+     if (CHROMA444(h)) {
+         if (is_complex || h->pixel_shift)

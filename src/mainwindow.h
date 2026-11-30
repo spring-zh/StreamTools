@@ -101,10 +101,11 @@ private:
     QStackedWidget *m_leftStack = nullptr;
     QTreeWidget *m_fileTree = nullptr;
     MacroblockView *m_macroView = nullptr;
-    QLabel *m_unitInfo = nullptr;
     QLabel *m_previewQuality = nullptr;
     QTextBrowser *m_frameStats = nullptr;
     QTreeWidget *m_slices = nullptr;
+    QWidget *m_slicePage = nullptr;
+    QTreeWidget *m_referenceMarking = nullptr;
     QTreeWidget *m_cuTree = nullptr;
     QTreeWidget *m_syntax = nullptr;
     QPlainTextEdit *m_hex = nullptr;

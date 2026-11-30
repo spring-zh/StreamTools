@@ -1050,7 +1050,9 @@ ParameterSetInfo parseAvcSps(const QByteArray &payload) {
     sps.pocType = int(br.ue()); field(sps.fields,"pic_order_cnt_type",sps.pocType,"ue(v)");
     if (sps.pocType == 0) { sps.log2Poc = int(br.ue()) + 4; field(sps.fields,"log2_max_pic_order_cnt_lsb_minus4",sps.log2Poc - 4,"ue(v)"); }
     else if (sps.pocType == 1) {
-        br.flag(); br.se(); br.se(); const int count = int(br.ue()); for (int i = 0; i < count; ++i) br.se();
+        sps.deltaPicOrderAlwaysZero=br.flag();
+        field(sps.fields,"delta_pic_order_always_zero_flag",sps.deltaPicOrderAlwaysZero,"u(1)");
+        br.se(); br.se(); const int count = int(br.ue()); for (int i = 0; i < count; ++i) br.se();
     }
     sps.maxReferences = int(br.ue()); field(sps.fields,"max_num_ref_frames",sps.maxReferences,"ue(v)"); br.flag();
     const int widthMbs = int(br.ue()) + 1, heightMap = int(br.ue()) + 1;
@@ -1237,17 +1239,24 @@ SliceInfo parseMpeg4Vop(const NalUnit &unit, const ParameterSetInfo &vol) {
 
 SliceInfo parseAvcSlice(const NalUnit &nal, const QMap<int,ParameterSetInfo> &spsMap, const QMap<int,ParameterSetInfo> &ppsMap) {
     SliceInfo s; BitReader br(rbsp(nal.payload,1));
+    s.referenceMarkingStatus=QStringLiteral("未解析：缺少有效 PPS / SPS");
+    try {
     s.firstMb=int(br.ue());s.rawType=int(br.ue());s.type=sliceName(s.rawType);s.ppsId=int(br.ue());
     field(s.fields,"first_mb_in_slice",s.firstMb,"ue(v)");field(s.fields,"slice_type",QStringLiteral("%1 (%2)").arg(s.rawType).arg(s.type),"ue(v)");field(s.fields,"pic_parameter_set_id",s.ppsId,"ue(v)");
     const auto pps=ppsMap.value(s.ppsId);const auto sps=spsMap.value(pps.parentId);
     if (pps.id >= 0) s.entropyCoding = pps.entropyCoding;
     if (sps.id >= 0) {
+        if(pps.sliceGroups){s.referenceMarkingStatus=QStringLiteral("暂不支持：FMO PPS，无法可靠定位参考图像标记语法");return s;}
+        if(s.rawType<0||s.rawType>9||sps.pocType>2)throw std::runtime_error("invalid slice_type / pic_order_cnt_type");
         if(sps.separateColourPlane)br.readBits(2);
         s.frameNum=int(br.readBits(sps.log2FrameNum));field(s.fields,"frame_num",s.frameNum,QStringLiteral("u(%1)").arg(sps.log2FrameNum));
-        if (!sps.frameOnly) { s.fieldPicture=br.flag();if(s.fieldPicture)br.flag(); }
+        if (!sps.frameOnly) { s.fieldPicture=br.flag();field(s.fields,"field_pic_flag",s.fieldPicture,"u(1)");if(s.fieldPicture)field(s.fields,"bottom_field_flag",br.flag(),"u(1)"); }
         if (nal.nalType==5) { const int idr=int(br.ue());field(s.fields,"idr_pic_id",idr,"ue(v)"); }
         if (sps.pocType==0) { s.poc=int(br.readBits(sps.log2Poc));s.pocLsb=s.poc;s.pocBits=sps.log2Poc;field(s.fields,"pic_order_cnt_lsb",s.poc,QStringLiteral("u(%1)").arg(sps.log2Poc));if(pps.bottomFieldPocPresent&&!s.fieldPicture)s.deltaPocBottom=int(br.se()); }
-        else return s; // POC type 1/2 need their own derivation, not guessed ordering.
+        else if(sps.pocType==1&&!sps.deltaPicOrderAlwaysZero){
+            field(s.fields,"delta_pic_order_cnt[0]",br.se(),"se(v)");
+            if(pps.bottomFieldPocPresent&&!s.fieldPicture)field(s.fields,"delta_pic_order_cnt[1]",br.se(),"se(v)");
+        }
         if(pps.redundantPicCountPresent)br.ue();
         if (s.type=="B") field(s.fields,"direct_spatial_mv_pred_flag",br.flag(),"u(1)");
         if (s.type=="P"||s.type=="SP"||s.type=="B") {
@@ -1255,26 +1264,65 @@ SliceInfo parseAvcSlice(const NalUnit &nal, const QMap<int,ParameterSetInfo> &sp
             const bool overrideRefs=br.flag();field(s.fields,"num_ref_idx_active_override_flag",overrideRefs,"u(1)");
             if (overrideRefs) { s.numRefL0=int(br.ue())+1;field(s.fields,"num_ref_idx_l0_active_minus1",s.numRefL0-1,"ue(v)");if(s.type=="B"){s.numRefL1=int(br.ue())+1;field(s.fields,"num_ref_idx_l1_active_minus1",s.numRefL1-1,"ue(v)");} }
         }
-        // Snapshot just enough of the active header for safe POC reconstruction.
-        // A failure here must not discard the slice information parsed above.
-        try {
-            if(pps.id<0||pps.sliceGroups||s.fieldPicture||sps.separateColourPlane||s.numRefL0>32||s.numRefL1>32)return s;
+            if(s.numRefL0<0||s.numRefL1<0||s.numRefL0>32||s.numRefL1>32)throw std::runtime_error("invalid active reference count");
             const int lists=s.type=="B"?2:(s.type=="P"||s.type=="SP"?1:0);
             for(int list=0;list<lists;++list)if(br.flag()){
-                bool ended=false;for(int count=0;count<64;++count){const auto op=br.ue();if(op==3){ended=true;break;}if(op>2)return s;br.ue();}if(!ended)return s;
+                bool ended=false;for(int count=0;count<64;++count){const auto op=br.ue();if(op==3){ended=true;break;}if(op>2)throw std::runtime_error("invalid ref_pic_list_modification opcode");br.ue();}if(!ended)throw std::runtime_error("unterminated ref_pic_list_modification");
             }
             if((pps.weightedPred&&(s.type=="P"||s.type=="SP"))||(pps.weightedBipred==1&&s.type=="B")){
-                br.ue();if(sps.chroma)br.ue();
-                for(int list=0;list<lists;++list)for(int i=0;i<(list?s.numRefL1:s.numRefL0);++i){if(br.flag()){br.se();br.se();}if(sps.chroma&&br.flag())for(int c=0;c<2;++c){br.se();br.se();}}
+                const bool chroma=sps.chroma&&!sps.separateColourPlane;
+                br.ue();if(chroma)br.ue();
+                for(int list=0;list<lists;++list)for(int i=0;i<(list?s.numRefL1:s.numRefL0);++i){if(br.flag()){br.se();br.se();}if(chroma&&br.flag())for(int c=0;c<2;++c){br.se();br.se();}}
             }
+            auto markingField=[&](const QString &name,const QVariant &value,const QString &bits,const QString &description){
+                field(s.referenceMarkingFields,name,value,bits,description);
+                field(s.fields,name,value,bits,description);
+            };
             if(nal.refIdc){
-                if(nal.nalType==5){s.noOutputPrior=br.flag();br.flag();}
-                else if(br.flag()){
-                    bool ended=false;for(int count=0;count<64;++count){const auto op=br.ue();if(op==0){ended=true;break;}if(op>6)return s;if(op==1||op==3)br.ue();if(op==2)br.ue();if(op==3||op==6)br.ue();if(op==4)br.ue();if(op==5)s.mmco5=true;}if(!ended)return s;
+                if(nal.nalType==5){
+                    s.noOutputPrior=br.flag();
+                    markingField("no_output_of_prior_pics_flag",s.noOutputPrior,"u(1)",QStringLiteral("是否丢弃先前尚未输出的图像；不是清空参考标记的开关"));
+                    const bool longTerm=br.flag();
+                    markingField("long_term_reference_flag",longTerm,"u(1)",QStringLiteral("1：当前 IDR 标记为长期参考，索引 0；0：标记为短期参考"));
+                    s.referenceMarkingStatus=QStringLiteral("IDR · %1参考；无 MMCO 操作列表").arg(longTerm?QStringLiteral("长期"):QStringLiteral("短期"));
+                }else{
+                    const bool adaptive=br.flag();
+                    markingField("adaptive_ref_pic_marking_mode_flag",adaptive,"u(1)",QStringLiteral("0：滑动窗口；1：显式 MMCO 操作序列"));
+                    s.referenceMarkingStatus=QStringLiteral("滑动窗口管理 · 无显式 MMCO");
+                    if(adaptive){
+                        const QStringList meanings{
+                            QStringLiteral("结束操作序列（不是参考管理动作）"),
+                            QStringLiteral("将指定短期参考图像标记为不再用于参考"),
+                            QStringLiteral("将指定长期参考图像标记为不再用于参考"),
+                            QStringLiteral("将指定短期参考图像转为长期参考"),
+                            QStringLiteral("更新最大长期参考索引，移除超出范围的长期参考"),
+                            QStringLiteral("MMCO 5 重置：所有已有参考图像不再用于参考，并重置 frame_num / POC 状态；不等同于 IDR"),
+                            QStringLiteral("将当前图像标记为指定索引的长期参考")};
+                        bool ended=false;
+                        for(int i=0;i<64;++i){
+                            const auto op=br.ue();
+                            if(op>6)throw std::runtime_error("invalid memory_management_control_operation (expected 0..6)");
+                            markingField(QStringLiteral("memory_management_control_operation[%1]").arg(i),op,"ue(v)",meanings.at(op));
+                            auto operand=[&](const QString &name,const QString &meaning){markingField(QStringLiteral("%1[%2]").arg(name).arg(i),br.ue(),"ue(v)",meaning);};
+                            if(op==0){ended=true;s.referenceMarkingStatus=QStringLiteral("自适应参考管理 · %1 个 MMCO%2").arg(i).arg(s.mmco5?QStringLiteral(" · MMCO 5 重置"):QString());break;}
+                            if(op==1||op==3)operand("difference_of_pic_nums_minus1",QStringLiteral("PicNumX = CurrPicNum − (此值 + 1)；不是 POC / 列表帧号"));
+                            if(op==2)operand("long_term_pic_num",QStringLiteral("目标长期参考图像的 LongTermPicNum（场编码时不同于帧索引）"));
+                            if(op==3||op==6)operand("long_term_frame_idx",QStringLiteral("分配的长期参考帧索引 LongTermFrameIdx"));
+                            if(op==4)operand("max_long_term_frame_idx_plus1",QStringLiteral("0：不允许长期参考；否则最大索引 = 此值 − 1"));
+                            if(op==5)s.mmco5=true;
+                        }
+                        if(!ended)throw std::runtime_error("MMCO operation limit exceeded / missing terminator");
+                    }
                 }
-            }
-            s.avcOrderHeaderValid=true;
-        }catch(const std::exception &){s.avcOrderHeaderValid=false;}
+            }else s.referenceMarkingStatus=QStringLiteral("非参考图像 · nal_ref_idc = 0，不含 dec_ref_pic_marking() / MMCO");
+            s.referenceMarkingParsed=true;
+            // Marking syntax can be read for fields/type 1/2 without claiming POC mapping support.
+            s.avcOrderHeaderValid=sps.pocType==0&&!s.fieldPicture&&!sps.separateColourPlane;
+    }
+    }catch(const std::exception &e){
+        s.avcOrderHeaderValid=false;
+        s.referenceMarkingStatus=QStringLiteral("解析不完整：%1（保留已读取字段）").arg(QString::fromUtf8(e.what()));
+        field(s.fields,"dec_ref_pic_marking_parse_error",s.referenceMarkingStatus);
     }
     // QP lies near the end of the complete slice header. A conservative scan is intentionally avoided here.
     return s;

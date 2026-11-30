@@ -74,6 +74,22 @@
 namespace bitscope {
 namespace {
 
+void appendReferenceMarking(QTreeWidget *tree, const NalUnit &nal, const QString &identifier) {
+    const auto &slice=nal.slice;
+    auto *root=new QTreeWidgetItem(tree,{identifier,{}, {},slice.referenceMarkingStatus});
+    root->setExpanded(true);
+    root->setToolTip(3,slice.referenceMarkingStatus);
+    if(!slice.referenceMarkingParsed)root->setForeground(3,QColor("#ffb86b"));
+    new QTreeWidgetItem(root,{"nal_ref_idc",QString::number(nal.refIdc),"u(2)",QStringLiteral("0：非参考图像；非 0：存在参考图像标记语法")});
+    QTreeWidgetItem *operation=nullptr;
+    for(const auto &f:slice.referenceMarkingFields){
+        const bool opcode=f.name.startsWith("memory_management_control_operation[");
+        auto *item=new QTreeWidgetItem(opcode||!operation?root:operation,{f.name,f.value,f.bits,f.description});
+        item->setToolTip(0,f.name);item->setToolTip(3,f.description);
+        if(opcode){operation=item;item->setExpanded(true);if(f.value=="5")item->setForeground(3,QColor("#ffb86b"));}
+    }
+}
+
 class StreamFilterProxy final : public QSortFilterProxyModel {
 public:
     using QSortFilterProxyModel::QSortFilterProxyModel;
@@ -187,6 +203,11 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     m_av1BlockProvider = new Av1BlockProvider(this);
     m_motionProvider = new AvcMotionProvider(this);
     connect(m_macroView, &MacroblockView::motionRequested, m_motionProvider, &AvcMotionProvider::requestFrame);
+    connect(m_motionProvider,&AvcMotionProvider::intraReady,this,[this](int index,const QVector<IntraPredictionInfo> &blocks,const QString &error){
+        if(!m_stream||index<0||index>=m_stream->frames.size())return;
+        auto &frame=m_stream->frames[index];frame.intraPredictions=blocks;frame.intraPredictionsError=error;frame.intraByMacroblock.clear();
+        for(int i=0;i<blocks.size();++i)frame.intraByMacroblock[(blocks[i].y/16)*frame.unitColumns+blocks[i].x/16].append(i);
+    });
     connect(m_motionProvider, &AvcMotionProvider::ready, this, [this](int index, const QVector<MotionVectorInfo> &vectors) {
         if (!m_stream || index < 0 || index >= m_stream->frames.size()) return;
         auto &frame = m_stream->frames[index];
@@ -206,6 +227,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
             auto &old = m_stream->frames[m_motionCache.takeFirst()];
             old.motionVectors = {};
             old.motionByMacroblock.clear();
+            old.intraPredictions.clear();old.intraByMacroblock.clear();old.intraPredictionsError.clear();
             old.motionVectorsReady = false;
         }
         if (index == m_currentFrame) m_macroView->refreshFrameData();
@@ -534,7 +556,7 @@ void MainWindow::buildUi() {
     m_table->horizontalHeader()->setStretchLastSection(true);
     m_table->setColumnWidth(0, 56);
     m_table->setColumnWidth(1, 112);
-    m_table->setColumnWidth(2, 190);
+    m_table->setColumnWidth(2, 133);
     m_table->setColumnWidth(3, 112);
     m_table->setColumnWidth(4, 112);
     m_table->setColumnWidth(5, 90);
@@ -565,6 +587,7 @@ void MainWindow::buildUi() {
     grid->setChecked(true);
     grid->setToolTip(QStringLiteral("H.264 / MPEG-4 Part 2 显示 16×16 宏块；H.265 显示 CTU/CU；AV1 显示 Superblock 与实际 Coding Block"));
     slices->setChecked(true);
+    slices->setToolTip(QStringLiteral("H.264 / H.265 多 Slice 帧按 Slice 编号区分颜色，同类型也不同色；单 Slice 保留 I/P/B 类型色。悬停查看所属编号，范围按起始地址推导。关闭时隐藏填色和边界。"));
     qpOverlay->setChecked(false);
     qpOverlay->setToolTip(QStringLiteral("按实际解码量化值着色：蓝色较低，红色较高；AV1 按 Coding Block QIndex"));
     overlayTools->addWidget(grid);
@@ -599,14 +622,11 @@ void MainWindow::buildUi() {
     pictureLayout->addLayout(overlayTools);
     m_previewQuality=new QLabel(QStringLiteral("选择帧后先显示缩略图，再按需加载原分辨率"),picturePage);
     m_previewQuality->setObjectName("previewQuality");
-    pictureLayout->addWidget(m_previewQuality);
+    m_previewQuality->setWordWrap(false);
+    m_previewQuality->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     m_macroView = new MacroblockView(picturePage);
     pictureLayout->addWidget(m_macroView, 1);
-    const QString previewHint = QStringLiteral("滚轮缩放 · 放大后拖拽平移 · 悬停查看宏块 / CU / Coding Block 详情");
-    m_unitInfo = new QLabel(previewHint, picturePage);
-    m_unitInfo->setObjectName(QStringLiteral("hint"));
-    m_unitInfo->setWordWrap(true);
-    pictureLayout->addWidget(m_unitInfo);
+    pictureLayout->addWidget(m_previewQuality);
     connect(grid, &QCheckBox::toggled, m_macroView, &MacroblockView::setGridVisible);
     connect(slices, &QCheckBox::toggled, m_macroView, &MacroblockView::setSliceOverlayVisible);
     connect(qpOverlay, &QCheckBox::toggled, m_macroView, &MacroblockView::setQpOverlayVisible);
@@ -615,11 +635,6 @@ void MainWindow::buildUi() {
     connect(previewZoomFit, &QToolButton::clicked, m_macroView, &MacroblockView::resetView);
     connect(m_macroView, &MacroblockView::zoomChanged, previewZoomLabel, [previewZoomLabel](double zoom) {
         previewZoomLabel->setText(QStringLiteral("%1%").arg(qRound(zoom * 100.0)));
-    });
-    connect(m_macroView, &MacroblockView::unitHovered, this, [this](const QString &text) {
-        m_unitInfo->setText(text.isEmpty()
-            ? QStringLiteral("滚轮缩放 · 放大后拖拽平移 · 悬停查看宏块 / CU / Coding Block 详情")
-            : text);
     });
     m_tabs->addTab(picturePage, QStringLiteral("画面 / 宏块"));
 
@@ -637,11 +652,23 @@ void MainWindow::buildUi() {
             [this](QTreeWidgetItem *item) { populateCuTreeChildren(item); });
     m_tabs->addTab(m_cuTree, QStringLiteral("CTU / CU"));
 
-    m_slices = new QTreeWidget(m_tabs);
+    auto *sliceSplitter = new QSplitter(Qt::Vertical,m_tabs);
+    m_slicePage = sliceSplitter;
+    m_slices = new QTreeWidget(sliceSplitter);
     m_slices->setHeaderLabels({QStringLiteral("Slice"), QStringLiteral("类型"), QStringLiteral("起始地址"), QStringLiteral("覆盖范围"), QStringLiteral("PPS"), QStringLiteral("实际平均 QP")});
     m_slices->setRootIsDecorated(false);
     m_slices->setAlternatingRowColors(true);
-    m_tabs->addTab(m_slices, QStringLiteral("Slice"));
+    m_referenceMarking = new QTreeWidget(sliceSplitter);
+    m_referenceMarking->setHeaderLabels({QStringLiteral("参考图像标记 / MMCO 语法"),QStringLiteral("值"),QStringLiteral("编码"),QStringLiteral("说明")});
+    m_referenceMarking->setAlternatingRowColors(true);
+    m_referenceMarking->setUniformRowHeights(true);
+    m_referenceMarking->setColumnWidth(0,400);
+    m_referenceMarking->setColumnWidth(1,70);
+    m_referenceMarking->setColumnWidth(2,70);
+    m_referenceMarking->setToolTip(QStringLiteral("按 Slice 显示 dec_ref_pic_marking() 原始语法。参数不是显示帧号；精确目标图像需结合 DPB 状态。"));
+    sliceSplitter->setStretchFactor(0,1);sliceSplitter->setStretchFactor(1,3);
+    sliceSplitter->setSizes({160,420});
+    m_tabs->addTab(m_slicePage, QStringLiteral("Slice"));
 
     m_syntax = new QTreeWidget(m_tabs);
     m_syntax->setHeaderLabels({QStringLiteral("语法字段"), QStringLiteral("值"), QStringLiteral("编码"), QStringLiteral("说明")});
@@ -916,7 +943,7 @@ void MainWindow::parseFinished() {
     m_rawPlane->blockSignals(true);m_rawPlane->clear();
     m_rawPlane->addItems(m_stream->rawFormat.rgb()?QStringList{QStringLiteral("彩色"),"R","G","B","A"}:QStringList{QStringLiteral("彩色"),"Y","U","V"});
     m_rawPlane->blockSignals(false);m_rawPlane->setVisible(raw);m_rawSettings->setVisible(raw);
-    for(QWidget *page:{static_cast<QWidget *>(m_slices),static_cast<QWidget *>(m_syntax),static_cast<QWidget *>(m_references),static_cast<QWidget *>(m_hex)})m_tabs->setTabVisible(m_tabs->indexOf(page),!raw);
+    for(QWidget *page:{m_slicePage,static_cast<QWidget *>(m_syntax),static_cast<QWidget *>(m_references),static_cast<QWidget *>(m_hex)})m_tabs->setTabVisible(m_tabs->indexOf(page),!raw);
     if(raw)m_tabs->setCurrentIndex(0);
     for(int column:{2,4,7})m_table->setColumnHidden(column,raw);
     if (auto *qpOverlay = findChild<QCheckBox *>(QStringLiteral("qpOverlay"))) {
@@ -929,7 +956,8 @@ void MainWindow::parseFinished() {
     }
     m_tabs->setTabText(0, raw?QStringLiteral("画面 / 像素"):(av1 ? QStringLiteral("画面 / Superblock") : QStringLiteral("画面 / 宏块")));
     m_mode->setItemText(1, mpeg4 ? QStringLiteral("起始码单元视图") : (av1 ? QStringLiteral("OBU 视图") : QStringLiteral("NAL 视图")));
-    m_tabs->setTabText(m_tabs->indexOf(m_slices), mpeg4 ? QStringLiteral("VOP") : (av1 ? QStringLiteral("Frame Header") : QStringLiteral("Slice")));
+    m_tabs->setTabText(m_tabs->indexOf(m_slicePage), mpeg4 ? QStringLiteral("VOP") : (av1 ? QStringLiteral("Frame Header") : QStringLiteral("Slice")));
+    m_referenceMarking->setVisible(m_stream->codec==Codec::Avc);
     const bool avc = m_stream->codec == Codec::Avc;
     if (avc && m_tabs->currentWidget() == m_cuTree) m_tabs->setCurrentIndex(0);
     m_tabs->setTabVisible(m_tabs->indexOf(m_cuTree), !avc&&!raw);
@@ -989,7 +1017,7 @@ void MainWindow::setViewMode(int index) {
     m_typeFilter->addItem(QStringLiteral("全部类型"), QString());
     if(m_stream&&m_stream->codec==Codec::Raw){
         m_typeFilter->setEnabled(false);m_search->setPlaceholderText(QStringLiteral("搜索帧号、偏移…"));
-        m_table->setColumnWidth(1,112);m_table->setColumnWidth(3,112);m_table->setColumnWidth(5,90);m_table->setColumnWidth(6,110);
+        m_table->setColumnWidth(1,112);m_table->setColumnWidth(2,133);m_table->setColumnWidth(3,112);m_table->setColumnWidth(5,90);m_table->setColumnWidth(6,110);
         updateFilters();return;
     }
     if (index == 0) {
@@ -1008,7 +1036,7 @@ void MainWindow::setViewMode(int index) {
             m_typeFilter->addItem(QStringLiteral("B 帧"), QStringLiteral("B"));
         }
         m_table->setColumnWidth(1, 112);
-        m_table->setColumnWidth(2, 190);
+        m_table->setColumnWidth(2, 133);
         m_table->setColumnWidth(3, 112);
         m_table->setColumnWidth(4, 112);
         m_table->setColumnWidth(5, 90);
@@ -1180,13 +1208,13 @@ void MainWindow::showFrame(int frameIndex) {
     m_timeline->setSelectedFrame(frameIndex);
     if(m_stream->codec==Codec::Raw){
         updateFrameStatistics(frameIndex);
-        m_unitInfo->setText(QStringLiteral("滚轮缩放 · 拖拽平移 · 悬停查看原始像素分量；时间根据设置的帧率计算"));
         updateVisiblePreviews();
         return;
     }
     updateCuTree(frameIndex);
 
     m_slices->clear();
+    m_referenceMarking->clear();
     for (int i = 0; i < frame.sliceNalIndices.size(); ++i) {
         const NalUnit &nal = m_stream->nals.at(frame.sliceNalIndices.at(i));
         const SliceInfo &slice = nal.slice;
@@ -1209,6 +1237,7 @@ void MainWindow::showFrame(int frameIndex) {
                 ? (slice.quantizer >= 0 ? QString::number(slice.quantizer) : QStringLiteral("—"))
                 : QString::number(slice.ppsId));
         auto *item = new QTreeWidgetItem(m_slices, {identifier, slice.type, start, range, parameter, qp});
+        if(m_stream->codec==Codec::Avc)appendReferenceMarking(m_referenceMarking,nal,identifier+" · dec_ref_pic_marking()");
         if (i == 0 && frame.truncatedStart) item->setForeground(2, QColor(QStringLiteral("#ff6b6b")));
     }
     for (int column = 0; column < m_slices->columnCount(); ++column) m_slices->resizeColumnToContents(column);
@@ -1331,8 +1360,10 @@ void MainWindow::showNal(int nalIndex) {
     }
     requestFullPreview();
     m_slices->clear();
+    m_referenceMarking->clear();
     if (nal.hasSlice) {
         const SliceInfo &slice = nal.slice;
+        if(m_stream->codec==Codec::Avc)appendReferenceMarking(m_referenceMarking,nal,QStringLiteral("NAL %1 · dec_ref_pic_marking()").arg(nal.index));
         new QTreeWidgetItem(m_slices, {m_stream->codec == Codec::Mpeg4Visual ? QStringLiteral("VOP %1").arg(nal.index) : (m_stream->codec == Codec::Av1 ? QStringLiteral("OBU %1").arg(nal.index) : QStringLiteral("NAL %1").arg(nal.index)), slice.type,
             QString::number(m_stream->codec == Codec::Hevc ? slice.address : slice.firstMb), m_stream->codec == Codec::Mpeg4Visual ? QStringLiteral("当前 VOP") : (m_stream->codec == Codec::Av1 ? QStringLiteral("当前 Frame OBU") : QStringLiteral("当前 Slice")), (m_stream->codec == Codec::Mpeg4Visual || m_stream->codec == Codec::Av1) ? (slice.quantizer >= 0 ? QString::number(slice.quantizer) : QStringLiteral("—")) : QString::number(slice.ppsId), QStringLiteral("—")});
     }
@@ -1958,6 +1989,7 @@ void MainWindow::clearDetails(const QString &message) {
     if (m_frameStats)
         m_frameStats->setText(QStringLiteral("当前帧统计 · %1").arg(message.toHtmlEscaped()));
     m_slices->clear();
+    m_referenceMarking->clear();
     if (m_cuTree)
         m_cuTree->clear();
     m_syntax->clear();

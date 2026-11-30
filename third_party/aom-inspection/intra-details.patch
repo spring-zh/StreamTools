@@ -1,0 +1,36 @@
+--- a/av1/decoder/inspection.h
++++ b/av1/decoder/inspection.h
+@@ -38,6 +38,8 @@
+   int16_t ref_frame[2];
+   int16_t mode;
+   int16_t uv_mode;
++  int16_t angle_delta[2];
++  int16_t filter_intra;
+   int16_t bsize;
+   int16_t skip;
+   int16_t segment_id;
+--- a/av1/decoder/inspection.c
++++ b/av1/decoder/inspection.c
+@@ -93,6 +93,10 @@
+       mi->ref_frame[1] = mbmi->ref_frame[1];
+       // Prediction Mode
+       mi->mode = mbmi->mode;
++      mi->angle_delta[0] = mbmi->angle_delta[0];
++      mi->angle_delta[1] = mbmi->angle_delta[1];
++      mi->filter_intra = mbmi->filter_intra_mode_info.use_filter_intra
++          ? mbmi->filter_intra_mode_info.filter_intra_mode : -1;
+       mi->intrabc = (int16_t)mbmi->use_intrabc;
+       mi->palette = (int16_t)mbmi->palette_mode_info.palette_size[0];
+       mi->uv_palette = (int16_t)mbmi->palette_mode_info.palette_size[1];
+--- a/examples/inspect.c
++++ b/examples/inspect.c
+@@ -654,6 +654,9 @@
+                           offsetof(insp_mi_data, dual_filter_type), 0);
+   }
+   if (layers & MODE_LAYER) {
++    buf += put_block_info(buf, NULL, "angle_delta", offsetof(insp_mi_data, angle_delta), 2);
++    buf += put_block_info(buf, NULL, "filter_intra", offsetof(insp_mi_data, filter_intra), 0);
++    buf += put_block_info(buf, NULL, "palette_size", offsetof(insp_mi_data, palette), 0);
+     buf += put_block_info(buf, prediction_mode_map, "mode",
+                           offsetof(insp_mi_data, mode), 0);
+   }
