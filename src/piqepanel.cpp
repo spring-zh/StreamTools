@@ -73,7 +73,7 @@ void PiqePanel::refresh(){
     if(available&&m_cache.contains(key)){
         const auto &r=m_cache[key];
         const QString score=std::isfinite(r.score)?QString::number(r.score,'f',2)+QStringLiteral(" / 100（越低通常越好）"):QStringLiteral("不适用（活动块不足）");
-        m_result->setText(QStringLiteral("<b>F%1 · PIQE %2</b><br>%3 × %4 · 活动块 %5 / %6 · 疑似块状失真 %7 · 疑似噪声 %8<br>显示序号 %9 · 首次耗时 %10 ms · 已缓存%11")
+        m_result->setText(QStringLiteral("<b>F%1 · PIQE %2</b><br>%3 × %4 · 活动块 %5 / %6 · 疑似块状失真 %7 · 疑似噪声 %8<br>POC 帧号 / 显示序号 %9 · 首次耗时 %10 ms · 已缓存%11")
             .arg(r.frame).arg(score).arg(r.width).arg(r.height).arg(r.activeBlocks).arg(r.totalBlocks).arg(r.artifactBlocks).arg(r.noiseBlocks).arg(r.displayFrame).arg(r.elapsedMs)
             .arg(r.notice.isEmpty()?QString():QStringLiteral("<br>")+r.notice.toHtmlEscaped()));
         m_map->plain=r.picture;m_map->marked=r.overlay;

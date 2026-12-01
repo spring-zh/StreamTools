@@ -46,6 +46,34 @@ static void testElementaryOrder(){
     s->nals[3].slice.fieldPicture=true;error.clear();check(qualityElementaryOrder(s,error).isEmpty()&&error.contains(QStringLiteral("场图像")),"field picture guarded");s->nals[3].slice.fieldPicture=false;
     s->nals[2].slice.pocLsb=4;error.clear();check(qualityElementaryOrder(s,error).isEmpty()&&error.contains(QStringLiteral("重复 POC")),"duplicate POC inside CVS guarded");
 }
+static void testPocNumbering(){
+    auto s=std::make_shared<StreamInfo>();s->codec=Codec::Avc;s->containerFile=true;
+    appendPicture(s,5,0);appendPicture(s,1,6);appendPicture(s,1,2,false);
+    // Deliberately contradict the presentation timestamps, including duplicates.
+    s->frames[0].pts=100;s->frames[1].pts=0;s->frames[2].pts=0;
+    auto mapping=qualityFrameMapping(s,1);
+    check(mapping.error.isEmpty()&&mapping.outputOrdinal==2&&mapping.displayFrame==3,"AVC POC 0 2 6 preserves missing slot while decoding output 2");
+    check(mapping.notice.contains(QStringLiteral("步长 2")),"inferred POC cadence exposed");
+    appendPicture(s,5,0);appendPicture(s,1,2);
+    mapping=qualityFrameMapping(s,4);check(mapping.error.isEmpty()&&mapping.outputOrdinal==4&&mapping.displayFrame==5,"POC reset adds previous segment span including holes");
+    check(!qualityFrameMapping(s,1,4).error.isEmpty(),"incompatible explicit cadence rejected");
+    s=std::make_shared<StreamInfo>();s->codec=Codec::Hevc;s->containerFile=true;
+    appendPicture(s,19,0);appendPicture(s,1,3);appendPicture(s,0,1,false);
+    mapping=qualityFrameMapping(s,1);check(mapping.error.isEmpty()&&mapping.outputOrdinal==2&&mapping.displayFrame==3,"HEVC missing POC 2 keeps reference frame 3");
+    appendPicture(s,0,2,false);s->nals.last().slice.fields.append({"pic_output_flag","false",{}, {}});
+    mapping=qualityFrameMapping(s,1);check(mapping.error.isEmpty()&&mapping.displayFrame==2,"explicit non-output picture is not treated as lost YUV frame");
+    check(!qualityFrameMapping(s,3).error.isEmpty(),"cannot assess suppressed picture");
+    s=std::make_shared<StreamInfo>();s->codec=Codec::Hevc;appendPicture(s,19,0);appendPicture(s,1,4);appendPicture(s,0,2,false);
+    mapping=qualityFrameMapping(s,1);
+    check(mapping.error.isEmpty()&&mapping.outputOrdinal==2&&mapping.displayFrame==4&&mapping.notice.contains(QStringLiteral("H.265 默认步长 1")),"HEVC default remains one despite all surviving POCs being even");
+    check(qualityFrameMapping(s,1,2).displayFrame==2,"explicit HEVC step override still works");
+    s=std::make_shared<StreamInfo>();s->codec=Codec::Avc;appendPicture(s,5,0);appendPicture(s,1,4);appendPicture(s,1,8);
+    mapping=qualityFrameMapping(s,2,2);check(mapping.error.isEmpty()&&mapping.outputOrdinal==2&&mapping.displayFrame==4,"explicit step handles regularly missing frames in no-B stream");
+    check(qualityFrameMapping(s,2).notice.contains(QStringLiteral("手动指定")),"ambiguous auto cadence documented");
+    check(qualityPtsNotice(true,"1.0",0.0).contains("PTS"),"PTS mismatch becomes notice");
+    check(!qualityPtsNotice(true,"NOPTS",0.0).isEmpty(),"missing PTS becomes notice");
+    check(qualityPtsNotice(true,"1.001",1.0).isEmpty()&&qualityPtsNotice(false,"NOPTS",0).isEmpty(),"matching or elementary timestamps need no warning");
+}
 static void testElementaryPixels(const StreamPtr &mp4,const QString &ffmpeg,const QString &directory){
     if(mp4->codec!=Codec::Avc&&mp4->codec!=Codec::Hevc)return;
     const bool avc=mp4->codec==Codec::Avc;const QString path=directory+(avc?"/quality.h264":"/quality.h265");
@@ -69,6 +97,35 @@ static void testElementaryPixels(const StreamPtr &mp4,const QString &ffmpeg,cons
         }
     }
     check(bSeen,"fixture really contains B frames");
+    auto shifted=std::make_shared<StreamInfo>(*mp4);
+    for(auto &frame:shifted->frames)frame.pts+=60.;
+    const auto shiftedPixels=readNativeFrame(shifted,1,ffmpeg,{});
+    check(shiftedPixels.error.isEmpty()&&shiftedPixels.notice.contains("PTS"),"MP4 PTS mismatch produces warning not error");
+    check(shiftedPixels.bytes==pixels.mid(shiftedPixels.outputOrdinal*frameBytes,frameBytes),"PTS mismatch still extracts the POC-selected picture");
+    const auto shiftedPsnr=calculateFramePsnr(shifted,1,refPath,format,0,ffmpeg,{});
+    check(shiftedPsnr.error.isEmpty()&&std::isinf(shiftedPsnr.values.overall)&&shiftedPsnr.notice.contains("PTS"),"PSNR succeeds and carries PTS warning");
+    const auto shiftedPiqe=calculateFramePiqe(shifted,1,ffmpeg,{});
+    check(shiftedPiqe.error.isEmpty()&&shiftedPiqe.notice.contains("PTS"),"PIQE carries PTS warning too");
+    int removed=-1;
+    for(int i=1;i<mp4->frames.size();++i){
+        const auto map=qualityFrameMapping(raw,i);
+        if(!raw->frames[i].referencePicture&&map.outputOrdinal>0&&map.outputOrdinal<mp4->frames.size()-1){removed=i;break;}
+    }
+    check(removed>=0,"fixture has non-reference middle picture to remove");
+    QSet<int> omitted(raw->frames[removed].nalIndices.begin(),raw->frames[removed].nalIndices.end());QByteArray reduced;
+    for(const auto &nal:raw->nals)if(!omitted.contains(nal.index)){reduced.append(QByteArray::fromHex("00000001"));reduced.append(nal.payload);}
+    const auto gapPath=directory+(avc?"/gap.h264":"/gap.h265");write(gapPath,reduced);
+    const auto gap=BitstreamParser::parseFile(gapPath);check(gap->error.isEmpty()&&gap->frames.size()==raw->frames.size()-1,"remove one complete non-reference picture");
+    bool checkedGap=false;
+    for(int i=0;i<gap->frames.size();++i){const auto map=qualityFrameMapping(gap,i);
+        if(map.error.isEmpty()&&map.displayFrame>map.outputOrdinal){
+            const auto r=calculateFramePsnr(gap,i,refPath,format,0,ffmpeg,{});
+            if(!r.error.isEmpty())qWarning().noquote()<<"Gap test:"<<avc<<r.error;
+            check(r.error.isEmpty()&&std::isinf(r.values.overall)&&r.referenceFrame>r.outputOrdinal,"lost middle picture preserves reference hole and subsequent PSNR stays exact");
+            checkedGap=true;break;
+        }
+    }
+    check(checkedGap,"real missing POC leaves a reference hole");
 }
 namespace bitscope {
 struct FullResolutionTest {
@@ -129,12 +186,24 @@ struct PsnrPanelTest {
         panel.m_offset->setValue(1);check(!panel.m_result->text().contains(QStringLiteral("∞")),"alignment offset invalidates displayed result");
         panel.request();check(waitFor([&]{return !panel.m_pending&&!panel.m_busy;}),"offset calculation finishes");
         check(panel.m_result->text().contains(QStringLiteral("参考帧 1")),"explicit display-to-reference mapping");
+        auto &cached=panel.m_cache[panel.cacheKey()];cached.notice=QStringLiteral("PTS <1> 与当前帧不一致，按帧序继续评估");panel.refresh();
+        check(panel.m_result->text().contains("PTS &lt;1&gt;"),"cached PTS notices are visible and HTML escaped");
+        if(!qEnvironmentVariableIsEmpty("BITSCOPE_PSNR_SCREENSHOT")){
+            panel.resize(900,380);panel.show();QApplication::processEvents();
+            check(panel.grab().save(qEnvironmentVariable("BITSCOPE_PSNR_SCREENSHOT")),"PSNR alignment controls screenshot");
+        }
+        const auto oldKey=panel.cacheKey();panel.m_pocStep->setValue(2);
+        check(panel.cacheKey()!=oldKey&&!panel.m_pending&&!panel.m_busy,"POC cadence changes cache key without launching work");
+        auto hevc=std::make_shared<StreamInfo>();hevc->codec=Codec::Hevc;panel.setStream(hevc);
+        check(panel.m_pocStep->value()==0&&panel.m_pocStep->specialValueText()==QStringLiteral("默认 1"),"new HEVC file resets manual override and shows default one");
+        panel.setStream(openRawVideo(path,f));check(panel.m_pocStep->specialValueText()==QStringLiteral("自动推断"),"leaving HEVC clears its default label");
         panel.setStream({});check(panel.m_cache.isEmpty()&&!panel.m_compute->isEnabled(),"stream reset clears cache and disables compute");
     }
 };
 }
 void testFramePsnr(){
     testElementaryOrder();
+    testPocNumbering();
     FullResolutionTest::basic();
     RawVideoFormat f;f.width=f.height=2;
     const auto a=QByteArray::fromHex("101010108080"),b=QByteArray::fromHex("111111118080");
@@ -156,10 +225,10 @@ void testFramePsnr(){
     auto compare=calculateFramePsnr(raw,0,path,f,1,QString(),{});check(compare.error.isEmpty()&&compare.referenceFrame==1&&std::isfinite(compare.values.overall),"reference offset applied");
     check(!calculateFramePsnr(raw,1,path,f,1,QString(),{}).error.isEmpty(),"reference out of range rejected");
     auto encoded=std::make_shared<StreamInfo>();encoded->codec=Codec::Avc;encoded->containerFile=true;
-    for(int i=0;i<3;++i){FrameInfo frame;frame.index=i;frame.randomAccess=i==0;frame.pts=i==1?.08:i==2?.04:0.;encoded->frames<<frame;}
-    error.clear();check(psnrDisplayOrdinal(encoded,1,error)==2&&psnrDisplayOrdinal(encoded,2,error)==1,"B frame display order follows PTS not decode index");
-    encoded->frames[2].pts=.08;error.clear();check(psnrDisplayOrdinal(encoded,1,error)<0&&!error.isEmpty(),"ambiguous timestamps rejected");
-    encoded->containerFile=false;encoded->frames[2].type="B";error.clear();check(psnrDisplayOrdinal(encoded,2,error)<0,"ambiguous reordered elementary stream rejected");
+    appendPicture(encoded,5,0);appendPicture(encoded,1,4);appendPicture(encoded,1,2,false);
+    error.clear();check(psnrDisplayOrdinal(encoded,1,error)==2&&psnrDisplayOrdinal(encoded,2,error)==1,"B frame display order follows POC even when all PTS are equal");
+    encoded->frames[2].pts=.08;error.clear();check(psnrDisplayOrdinal(encoded,1,error)==2&&error.isEmpty(),"timestamps do not override valid POC order");
+    encoded->containerFile=false;encoded->nals[2].slice.avcOrderHeaderValid=false;error.clear();check(psnrDisplayOrdinal(encoded,2,error)<0,"ambiguous reordered elementary stream rejected");
     PsnrPanelTest::run(path,f);
     // Optional integration test uses committed tiny fixtures; no encoding and
     // no package-script hook. Run locally with BITSCOPE_PSNR_FIXTURES set.

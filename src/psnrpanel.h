@@ -35,7 +35,7 @@ private:
     bool m_busy=false, m_pending=false;
     QLabel *m_referenceLabel=nullptr,*m_result=nullptr;
     QPushButton *m_compute=nullptr,*m_cancel=nullptr;
-    QSpinBox *m_offset=nullptr;
+    QSpinBox *m_offset=nullptr,*m_pocStep=nullptr;
     QThreadPool m_pool;
     QFutureWatcher<FramePsnrResult> m_watcher;
     QTimer m_delay;

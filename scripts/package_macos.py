@@ -255,6 +255,25 @@ def collect_notices(sources, destination):
     return copied
 
 
+def sign_bundle(app, files, identity):
+    sign = ["codesign", "--force", "--sign", identity]
+    if identity != "-":
+        sign += ["--options", "runtime", "--timestamp"]
+    with (app / "Contents/Info.plist").open("rb") as stream:
+        executable_name = plistlib.load(stream)["CFBundleExecutable"]
+    main_executable = (app / "Contents/MacOS" / executable_name).resolve()
+    # Signing the main executable also signs its enclosing app. Defer it until
+    # all nested code is signed, regardless of the Mach-O file sort order.
+    for binary in files:
+        if binary.resolve() != main_executable:
+            run([*sign, binary], capture=True)
+    for framework in sorted(app.rglob("*.framework"), key=lambda p: len(p.parts), reverse=True):
+        run([*sign, framework], capture=True)
+    run([*sign, app], capture=True)
+    refresh_signed_inodes(files)
+    run(["codesign", "--verify", "--deep", "--strict", app], capture=True)
+
+
 def refresh_signed_inodes(files):
     # macOS may retain the old signature of binaries modified in place by
     # install_name_tool/codesign. Keep the signed bytes and metadata unchanged,
@@ -376,17 +395,7 @@ def main():
                 "collected_notices": notices}
     (output / "build-manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"[4/6] 签名（{manifest['signing']}）…", flush=True)
-    sign = ["codesign", "--force", "--sign", args.sign_identity]
-    if args.sign_identity != "-":
-        sign += ["--options", "runtime", "--timestamp"]
-    # Sign from the inside out; never modify any binaries after signing.
-    for binary in files:
-        run([*sign, binary], capture=True)
-    for framework in sorted(app.rglob("*.framework"), key=lambda p: len(p.parts), reverse=True):
-        run([*sign, framework], capture=True)
-    run([*sign, app], capture=True)
-    refresh_signed_inodes(files)
-    run(["codesign", "--verify", "--deep", "--strict", app], capture=True)
+    sign_bundle(app, files, args.sign_identity)
     print("[5/6] 在精简环境中测试打包后的程序…", flush=True)
     clean_env = {k: v for k, v in os.environ.items() if not k.startswith(("DYLD_", "QT_", "BITSCOPE_"))}
     clean_env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"

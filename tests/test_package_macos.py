@@ -2,7 +2,10 @@
 import importlib.util
 import os
 from pathlib import Path
+import plistlib
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -14,6 +17,30 @@ SPEC.loader.exec_module(package)
 
 
 class PackagingTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("clang") and shutil.which("codesign"),
+                         "requires macOS signing tools")
+    def test_sign_bundle_with_unsigned_ffmpeg(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = Path(directory) / "folder with spaces/BitScope.app"
+            macos = app / "Contents/MacOS"
+            macos.mkdir(parents=True)
+            with (app / "Contents/Info.plist").open("wb") as stream:
+                plistlib.dump({"CFBundleExecutable": "BitScope", "CFBundleIdentifier": "test.bitscope",
+                              "CFBundlePackageType": "APPL"}, stream)
+            source = Path(directory) / "main.c"
+            source.write_text("int main(void) { return 0; }\n")
+            main = macos / "BitScope"
+            helper = macos / "ffmpeg"
+            package.run(["clang", source, "-o", main], capture=True)
+            shutil.copy2(main, helper)
+            for binary in (main, helper):
+                package.run(["codesign", "--remove-signature", binary], capture=True)
+            # This ordering used to sign the enclosing app before its helper.
+            package.sign_bundle(app, [main, helper], "-")
+            package.run(["codesign", "--verify", "--deep", "--strict", app], capture=True)
+            package.run([main], capture=True)
+            package.run([helper], capture=True)
+
     def test_qt68_help_exit_one_does_not_add_unsupported_signing_option(self):
         help_text = "Usage: macdeployqt app-bundle [options]\n   -codesign=<ident> : Run codesign\n"
         with patch.object(package.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, help_text)) as run:

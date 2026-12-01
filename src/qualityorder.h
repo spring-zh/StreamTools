@@ -6,8 +6,12 @@
 namespace bitscope {
 // Mapping for whole-file native decoding. POC is only ordered within a CVS;
 // an ordinary CRA is NOT a new CVS and its leading pictures must stay sortable.
-inline QVector<int> qualityElementaryOrder(const StreamPtr &stream,QString &error){
+inline QVector<int> qualityElementaryOrder(const StreamPtr &stream,QString &error,
+    QVector<qint64> *fullPocs=nullptr,QVector<int> *epochs=nullptr){
     error.clear();
+    if(fullPocs)fullPocs->fill(0,stream->frames.size());
+    if(epochs)epochs->fill(-1,stream->frames.size());
+    int epoch=-1;
     struct Picture {int index;qint64 poc;};
     QVector<int> order;QVector<Picture> sequence;QSet<qint64> pocs;
     qint64 previousMsb=0;int previousLsb=0,previousBits=0;
@@ -33,11 +37,11 @@ inline QVector<int> qualityElementaryOrder(const StreamPtr &stream,QString &erro
         const bool boundary=i==0||eos||(avc?type==5:(type>=16&&type<=20));
         if(boundary){
             if(i>0&&(avc?slice.noOutputPrior:flag(slice,"no_output_of_prior_pics_flag",false)))return fail(i,QStringLiteral("请求丢弃之前的待输出图像，不能只靠 POC 推断显示序号"));
-            flush();previousMsb=0;previousLsb=0;previousBits=0;suppressRasl=!avc&&(type>=16&&type<=21);
+            flush();++epoch;previousMsb=0;previousLsb=0;previousBits=0;suppressRasl=!avc&&(type>=16&&type<=21);
         }else if(!avc&&type>=16&&type<=21)suppressRasl=false;
         qint64 poc=frame.poc;
         if(avc){
-            if(!avcReordered){poc=i;}
+            if(!avcReordered&&!slice.avcOrderHeaderValid){poc=i;}
             else {
                 if(!slice.avcOrderHeaderValid||slice.pocBits<4||slice.pocBits>16||slice.pocLsb<0)return fail(i,QStringLiteral("H.264 需要完整 POC type 0 帧头；type 1/2 或缺失帧头暂不支持重排评估"));
                 if(slice.mmco5)return fail(i,QStringLiteral("H.264 MMCO 5 重置需要额外的解码输出映射，暂不猜测帧序号"));
@@ -52,9 +56,13 @@ inline QVector<int> qualityElementaryOrder(const StreamPtr &stream,QString &erro
             }
         }else{
             if(!frame.pocValid)return fail(i,QStringLiteral("完整 HEVC POC 尚未解析"));
+            if(fullPocs)(*fullPocs)[i]=poc;
+            if(epochs)(*epochs)[i]=epoch;
             if(!flag(slice,"pic_output_flag",true)||(suppressRasl&&(type==8||type==9)))continue;
         }
         if(pocs.contains(poc))return fail(i,QStringLiteral("同一解码序列中存在重复 POC %1").arg(poc));
+        if(fullPocs)(*fullPocs)[i]=poc;
+        if(epochs)(*epochs)[i]=avc&&!slice.avcOrderHeaderValid?-1:epoch;
         pocs.insert(poc);sequence.append({i,poc});
     }
     flush();return order;

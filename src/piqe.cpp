@@ -80,6 +80,7 @@ PiqeResult calculateFramePiqe(const StreamPtr &stream,int frame,const QString &f
     QString error;const auto gray=rawLumaSamples(native.format,native.bytes,stop,error);
     if(!error.isEmpty()){result.error=error;return result;}
     result=evaluatePiqe(gray,native.format.width,native.format.height,stop);result.frame=frame;result.displayFrame=native.displayFrame;result.elapsedMs=timer.elapsed();
+    if(!native.notice.isEmpty())result.notice+=QStringLiteral(" ")+native.notice;
     if(native.format.depth()>8)result.notice+=QStringLiteral(" 10-bit 亮度按当前帧峰值归一化至 8-bit 标度；不进行 HDR 评价。");
     if(native.format.rgb())result.notice+=QStringLiteral(" RGB 按 0.299R+0.587G+0.114B 转亮度，Alpha 不参与评价。");
     return result;
