@@ -1,6 +1,11 @@
 name: macOS build and package
 
 on:
+  workflow_call:
+    inputs:
+      architecture:
+        type: string
+        default: both
   workflow_dispatch:
     inputs:
       architecture:
@@ -13,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-package-${{ github.ref }}-${{ inputs.architecture }}
+  group: macos-package-${{ github.event_name }}-${{ github.ref }}-${{ inputs.architecture }}
   cancel-in-progress: true
 
 jobs:

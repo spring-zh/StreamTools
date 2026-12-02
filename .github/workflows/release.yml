@@ -1,0 +1,67 @@
+name: Version tag build and release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: version-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Check release helpers and version tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python3 -m unittest discover -s tests -p 'test_release.py' -v
+          python3 scripts/github_release.py validate --tag "$RELEASE_TAG"
+
+  windows:
+    needs: validate
+    uses: ./.github/workflows/windows-build.yml
+
+  macos:
+    needs: validate
+    uses: ./.github/workflows/macos-build.yml
+    with:
+      architecture: both
+
+  publish:
+    # Never publish a partial platform set if any build or smoke test fails.
+    needs: [windows, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Download this run's tested packages
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          pattern: BitScope-*
+          path: release-input
+          merge-multiple: false
+      - name: Prepare versioned archives and checksums
+        run: |
+          python3 scripts/github_release.py prepare --tag "$RELEASE_TAG" \
+            --run-number "$GITHUB_RUN_NUMBER" --artifacts release-input --output release-assets
+      - name: Upload draft assets, then publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/github_release.py publish --tag "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" --commit "$(git rev-parse HEAD)" --output release-assets

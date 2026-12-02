@@ -139,7 +139,7 @@ macOS CI 的精简 FFmpeg 构建已补齐这些功能；旧的精简打包版本
 
 #### GitHub Actions 手动编译 Mac 版本
 
-已提供 `.github/workflows/macos-build.yml`，**仅手动触发**，推送代码或标签不会自动构建。
+已提供 `.github/workflows/macos-build.yml`，支持手动构建，也由版本 Tag 发布流程调用；普通代码推送不会自动构建。
 
 1. 将工作流及 `scripts`、`tests`、`third_party` 提交并推送；首次使用需将工作流合入默认分支。
 2. 打开 **Actions → macOS build and package → Run workflow**，选择分支及 `architecture`：
@@ -166,7 +166,7 @@ CI 版 FFmpeg 仅包含本工具所需的四种视频解码、MP4/裸流输入�
 
 默认 ad-hoc 签名，**未做 Apple 公证**，首次运行可能需要在“系统设置 → 隐私与安全性”允许打开。
 最低 macOS 版本以包内 `使用说明.txt` 为准，不保证支持构建环境之前的所有系统。
-工作流不发布 GitHub Release，也不修改仓库。私有仓库运行可能消耗 Actions 配额。
+手动构建仅上传 Artifacts，不发布 GitHub Release，也不修改仓库。版本 Tag 发布见下节。私有仓库运行可能消耗 Actions 配额。
 
 本地全新克隆如需编译分析器，可安装依赖后执行：
 
@@ -266,8 +266,8 @@ macOS 可运行 `build/BitScope.app`，Linux 通常运行 `build/BitScope`。也
 5. 在 Windows 10/11 x64 上运行 `BitScope.exe`。干净电脑可能需要先运行
    `prerequisites/VC_redist.x64.exe` 安装微软 C++ x64 运行库。
 
-工作流仅手动触发，代码变更和标签推送不会自动运行。
-只上传构建产物，不创建 GitHub Release、不推送代码；权限仅 `contents: read`。
+工作流支持手动构建，也由版本 Tag 发布流程调用；普通代码推送不会自动运行。
+本构建工作流只上传构建产物，不创建 GitHub Release、不推送代码；权限仅 `contents: read`。
 仓库或组织如限制 Actions，需要允许工作流引用的 `actions/*` 和 `jurplel/install-qt-action`。
 Actions 引用固定提交 SHA，两个分析器源码固定提交，FFmpeg 固定版本并校验 SHA-256。
 测试失败不会上传“成功包”，仅保留构建诊断；默认 artifact 保存 14 天。
@@ -276,7 +276,57 @@ Actions 引用固定提交 SHA，两个分析器源码固定提交，FFmpeg 固�
 H.265 CU 和 AV1 Coding Block 提取、界面截图。测试文件在构建时生成，不使用个人视频。
 运行检查把程序复制到新路径，并从 PATH 移除 Qt/编译工具；这不能代替真实干净 Windows 电脑的验收。
 
-#### Windows 本地一键打包
+### 版本 Tag 自动构建与 GitHub Releases 发布
+
+已提供 `.github/workflows/release.yml`。先将本次工作流、脚本、测试提交并推送，
+再在**包含这些文件的提交**上创建版本 Tag，并推送该 Tag：
+
+```bash
+git tag -a v1.0.0 -m "BitScope v1.0.0"
+git push origin v1.0.0
+```
+
+只在本地打 Tag 不会触发。普通 `git push` 分支更新仍不会自动构建。
+Tag 格式支持 `v主版本.次版本.修订号`，如 `v1.0.0`；预发布支持
+`v1.1.0-alpha.1`、`v1.1.0-beta.1`、`v1.1.0-rc.1`，自动标为 **Pre-release**。
+其他 `v` 开头的 Tag 会在校验阶段失败，不启动平台构建；非 `v` 开头的 Tag 不触发。
+
+在 **Actions → Version tag build and release** 查看进度。流程复用现有构建和测试，
+同时生成 Windows x64、macOS arm64、macOS x86_64 三个版本。
+全部成功才创建 Release 草稿，上传全部附件后自动正式发布；任何平台构建失败均不发布。
+正式版附件示例：
+
+- `BitScope-v1.0.0-windows-x64.zip`
+- `BitScope-v1.0.0-macOS-arm64.zip`
+- `BitScope-v1.0.0-macOS-x86_64.zip`
+- `SHA256SUMS.txt`，以及带版本/平台前缀的构建清单、Mac 使用说明和测试记录。
+
+这些 ZIP 就是现有打包脚本产物，仅重命名，不重新压缩，也不修改签名或执行权限。
+Tag 用于 Release 标题和附件版本命名，不会自动修改源码中的应用版本常量。
+Release 自动生成更新说明，并记录源代码提交。macOS 仍是 ad-hoc 签名、未公证，
+Windows 仍未签名；此功能不代替签名、公证或第三方许可/源码分发义务审查。
+
+无需新增 PAT 或 Secret，使用 GitHub 自带 `GITHUB_TOKEN`，仅发布任务申请 `contents: write`。
+仓库/组织策略需允许该权限及所引用的 Actions；建议限制谁能创建 `v*` Tag。
+运行工作流的 Tag 指向哪次提交，就构建哪次提交，不会自动使用分支最新代码。
+
+失败时，在该次运行中选择 **Re-run failed jobs**；成功平台产物仍在有效期内时可直接复用。
+若 Artifacts 已过期（默认 14 天），选择 **Re-run all jobs**。
+上传中断只保留草稿，再次运行可续传覆盖本流程同一提交的草稿附件；
+已公开发布的版本或手工创建的草稿不会被自动覆盖。修订版本请打新 Tag，勿移动旧 Tag。
+GitHub 网页先创建已发布 Release 再触发构建的方式不受此流程支持，请先推送 Tag。
+
+本地可运行轻量发布逻辑测试，不编译、不转码，也不会创建实际 Release：
+
+```bash
+python3 -m unittest discover -s tests -p 'test_release.py' -v
+```
+
+实现参考：[GitHub CLI 创建 Release](https://cli.github.com/manual/gh_release_create)、
+[上传附件](https://cli.github.com/manual/gh_release_upload)、
+[发布草稿](https://cli.github.com/manual/gh_release_edit)。
+
+### Windows 本地一键打包
 
 安装 Visual Studio 2022（C++ 桌面开发和 Windows SDK）、Qt 的 `msvc2022_64` 组件、
 CMake 3.21+、Git、PowerShell 7 和 NASM。确保 `cmake`、`git`、`nasm` 在 PATH 中。

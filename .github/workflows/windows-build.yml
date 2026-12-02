@@ -1,14 +1,15 @@
 name: Windows x64 build and package
 
 on:
-  # Build only when explicitly requested from Actions > Run workflow.
+  # Manual build, or called by the version-tag release workflow.
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-x64-${{ github.ref }}
+  group: windows-x64-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
